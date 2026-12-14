@@ -11,8 +11,8 @@ description = "Run all Go tests"
 run = "CGO_ENABLED=1 go test -tags 'fts5' ./..."
 
 [tasks.install]
-description = "Install mem into GOPATH/bin"
-run = "CGO_ENABLED=1 go install -tags 'fts5' ./cmd/mem"
+description = "Install mem into ~/.local/bin"
+run = "mkdir -p \"$HOME/.local/bin\" && CGO_ENABLED=1 GOBIN=\"$HOME/.local/bin\" go install -tags 'fts5' ./cmd/mem"
 
 [tasks.ingest]
 description = "Run Phase 0 transcript and git backfill"
