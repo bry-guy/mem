@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bry-guy/mem/internal/embed"
@@ -68,5 +69,19 @@ func TestHybridSearchAndSupersessionSuppression(t *testing.T) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("expected abstention (0 hits), got %+v", empty)
+	}
+}
+
+func TestHitSnippetShowsMatchedChunk(t *testing.T) {
+	long := strings.Repeat("filler words here ", 300) + "the sqlite-vec chunk join"
+	tr := &store.Turn{TurnID: "s1:t2", Text: long, ProseText: prose.Strip(long)}
+	if got := hitSnippet(tr, "s1:t2#1", 40); !strings.HasPrefix(got, "… ") || !strings.Contains(prose.Chunks(long)[1], strings.TrimSuffix(got[len("… "):], "…")) {
+		t.Fatalf("chunk snippet = %q", got)
+	}
+	if got := hitSnippet(tr, "…the sqlite-vec chunk join", 160); got != "…the sqlite-vec chunk join" {
+		t.Fatalf("fts snippet = %q", got)
+	}
+	if got := hitSnippet(tr, "", 20); !strings.HasPrefix(got, "filler") {
+		t.Fatalf("default snippet = %q", got)
 	}
 }

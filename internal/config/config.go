@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // Config holds runtime settings loaded from config.json and environment variables.
@@ -30,6 +31,9 @@ type JudgeConfig struct {
 	TeacherURL string `json:"teacher_url,omitempty"`
 	TeacherMod string `json:"teacher_model,omitempty"`
 	TeacherKey string `json:"teacher_api_key,omitempty"`
+	// OpenRouterProvider is sent verbatim as the request's "provider" object, OpenRouter's provider routing
+	// (https://openrouter.ai/docs/features/provider-routing), e.g. {"zdr": true, "data_collection": "deny"}.
+	OpenRouterProvider json.RawMessage `json:"openrouter_provider,omitempty"`
 }
 
 type EmbedderConfig struct {
@@ -37,6 +41,9 @@ type EmbedderConfig struct {
 	BaseURL  string `json:"base_url"` // default: http://127.0.0.1:8081/v1
 	Model    string `json:"model"`    // e.g. "gemini-embedding-001", "gemini-embedding-2", "nomic-embed-text"
 	APIKey   string `json:"api_key,omitempty"`
+	// MaxInputBytes cuts each text to this many bytes before embedding, so a turn longer than the server's
+	// context can't fail a whole run. A token is at least one byte, so 16000 fits a 16384-token context.
+	MaxInputBytes int `json:"max_input_bytes,omitempty"`
 }
 
 type RadarConfig struct {
@@ -73,9 +80,10 @@ func Load(homeOverride string) (*Config, error) {
 			Model:    "local-judge",
 		},
 		Embedder: EmbedderConfig{
-			Provider: "openai",
-			BaseURL:  "http://127.0.0.1:8081/v1",
-			Model:    "nomic-embed-text",
+			Provider:      "openai",
+			BaseURL:       "http://127.0.0.1:8081/v1",
+			Model:         "nomic-embed-text",
+			MaxInputBytes: 16000,
 		},
 		Radar: RadarConfig{
 			Enabled:   false,
@@ -112,18 +120,19 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("MEM_JUDGE_MODEL"); v != "" {
 		cfg.Judge.Model = v
 	}
+	toOpenRouter := cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" || strings.Contains(cfg.Judge.BaseURL, "openrouter.ai")
 	if v := os.Getenv("MEM_JUDGE_API_KEY"); v != "" {
 		cfg.Judge.APIKey = v
 	} else {
 		switch cfg.Judge.Provider {
 		case "jev":
-			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" {
+			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" && toOpenRouter {
 				cfg.Judge.APIKey = k
 			} else if k := os.Getenv("JEV_API_KEY"); k != "" {
 				cfg.Judge.APIKey = k
 			}
 		case "openrouter-decisions", "decisions", "systemone", "mammoth":
-			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" {
+			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" && toOpenRouter {
 				cfg.Judge.APIKey = k
 			}
 		case "gemini":

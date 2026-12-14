@@ -67,9 +67,10 @@ async function runMem(
 	});
 }
 
-function spawnDetached(args: string[], cwd?: string): void {
+// spawnDetached runs script in sh without waiting on it, with $0 set to the mem binary and $1, $2… to args.
+function spawnDetached(script: string, args: string[], cwd?: string): void {
 	try {
-		const child = spawn(resolveMemBin(), args, {
+		const child = spawn("/bin/sh", ["-c", script, resolveMemBin(), ...args], {
 			cwd,
 			detached: true,
 			stdio: "ignore",
@@ -216,18 +217,17 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// Async non-blocking ingest when a run settles (and optional async judge/embed).
+	// When a run settles, ingest the session, then embed its new turns and, under MEM_AUTO_JUDGE=1, judge them: one
+	// detached shell, so each step sees what the step before it wrote and the agent loop never waits.
 	pi.on("agent_settled", async (_event, ctx) => {
 		const meta = getSessionMeta(ctx);
-		if (meta.sessionFile && existsSync(meta.sessionFile)) {
-			spawnDetached(["ingest", "--file", meta.sessionFile, "--no-git"], ctx.cwd);
+		if (!meta.sessionFile || !existsSync(meta.sessionFile)) return;
+		let script = '"$0" ingest --file "$1" --no-git';
+		if (meta.sessionId) {
+			script += '; "$0" embed --session "$2"';
+			if (process.env.MEM_AUTO_JUDGE === "1") script += '; "$0" judge --session "$2"';
 		}
-		if (meta.sessionId && process.env.MEM_AUTO_JUDGE === "1") {
-			spawnDetached(["judge", "--session", meta.sessionId], ctx.cwd);
-		}
-		if (meta.sessionId && process.env.MEM_AUTO_EMBED === "1") {
-			spawnDetached(["embed", "--session", meta.sessionId], ctx.cwd);
-		}
+		spawnDetached(script, [meta.sessionFile, meta.sessionId ?? ""], ctx.cwd);
 	});
 
 	// Phase 3 Auto-Radar: opt-in via MEM_RADAR=1, strictly non-blocking (250ms cap), silent below abstention threshold.

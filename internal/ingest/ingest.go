@@ -411,15 +411,23 @@ func ParsePiFile(path string, gitCache map[string]gitInfo) (store.Session, []sto
 }
 
 type claudeEntry struct {
-	Type        string          `json:"type"`
-	UUID        string          `json:"uuid"`
-	ParentUUID  *string         `json:"parentUuid"`
-	IsSidechain bool            `json:"isSidechain"`
-	SessionID   string          `json:"sessionId"`
-	Cwd         string          `json:"cwd"`
-	GitBranch   string          `json:"gitBranch"`
-	Timestamp   string          `json:"timestamp"`
-	Message     json.RawMessage `json:"message"`
+	Type       string  `json:"type"`
+	Subtype    string  `json:"subtype"`
+	UUID       string  `json:"uuid"`
+	ParentUUID *string `json:"parentUuid"`
+	// LogicalParentUUID links a compact_boundary entry, whose parentUuid is null, to the turn before compaction. Claude
+	// Code often never writes that turn to the file; the walk then continues from the last turn written before it.
+	LogicalParentUUID *string `json:"logicalParentUuid"`
+	IsSidechain       bool    `json:"isSidechain"`
+	// IsMeta and IsCompactSummary mark user entries Claude Code wrote itself (skill bodies, caveats, the summary a
+	// compacted session continues from), not text Bryan sent.
+	IsMeta           bool            `json:"isMeta"`
+	IsCompactSummary bool            `json:"isCompactSummary"`
+	SessionID        string          `json:"sessionId"`
+	Cwd              string          `json:"cwd"`
+	GitBranch        string          `json:"gitBranch"`
+	Timestamp        string          `json:"timestamp"`
+	Message          json.RawMessage `json:"message"`
 }
 
 // ParseClaudeFile parses a Claude Code JSONL transcript, walking the active parentUuid chain.
@@ -435,6 +443,7 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 	byID := make(map[string]claudeEntry)
 	var ordered []claudeEntry
 	var lastLeaf string
+	beforeBoundary := make(map[string]string)
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 256*1024), 32*1024*1024)
@@ -460,6 +469,9 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 			continue
 		}
 		if e.UUID != "" {
+			if e.Subtype == "compact_boundary" {
+				beforeBoundary[e.UUID] = lastLeaf
+			}
 			byID[e.UUID] = e
 			if e.Type == "user" || e.Type == "assistant" {
 				lastLeaf = e.UUID
@@ -488,10 +500,18 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 				break
 			}
 			active = append(active, e)
-			if e.ParentUUID == nil {
+			parent := e.ParentUUID
+			if parent == nil {
+				parent = e.LogicalParentUUID
+			}
+			if e.Subtype == "compact_boundary" && (parent == nil || byID[*parent].UUID == "") {
+				prev := beforeBoundary[e.UUID]
+				parent = &prev
+			}
+			if parent == nil {
 				break
 			}
-			cur = *e.ParentUUID
+			cur = *parent
 		}
 		for i, j := 0, len(active)-1; i < j; i, j = i+1, j-1 {
 			active[i], active[j] = active[j], active[i]
@@ -515,6 +535,7 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 		}
 		var m struct {
 			Role    string          `json:"role"`
+			Model   string          `json:"model"`
 			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(e.Message, &m); err != nil {
@@ -531,8 +552,11 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 				}
 				continue
 			}
-			text := extractContentText(m.Content)
-			if strings.TrimSpace(text) == "" {
+			if e.IsMeta || e.IsCompactSummary {
+				continue
+			}
+			text := cleanClaudeUserText(extractContentText(m.Content))
+			if text == "" || strings.HasPrefix(text, "This session is being continued from a previous conversation") {
 				continue
 			}
 			seq++
@@ -555,6 +579,11 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 				Worktree:     sess.Worktree,
 			})
 		case "assistant":
+			// Claude Code writes API errors (usage credits, spend and rate limits) and "No response requested." as
+			// assistant entries from model "<synthetic>"; no model said them.
+			if m.Model == "<synthetic>" {
+				continue
+			}
 			text, tools, files := extractAssistantBlocks(m.Content)
 			if strings.TrimSpace(text) == "" && len(tools) == 0 {
 				continue
@@ -777,6 +806,32 @@ func extractPathFromArgs(args map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// Claude Code puts its own text into user messages: reminders, background-task notices, slash-command and `!` shell
+// echoes. reClaudeHarnessBlock drops those blocks whole; reClaudeHarnessMarker drops bare markers; reClaudeTypedWrapper
+// drops the tags around what Bryan typed (a slash command and its arguments, a `!` command) and keeps the text.
+var (
+	reClaudeHarnessBlock = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>` +
+		`|<task-notification>.*?</task-notification>` +
+		`|<local-command-stdout>.*?</local-command-stdout>` +
+		`|<local-command-stderr>.*?</local-command-stderr>` +
+		`|<local-command-caveat>.*?</local-command-caveat>` +
+		`|<command-message>.*?</command-message>` +
+		`|<bash-stdout>.*?</bash-stdout>` +
+		`|<bash-stderr>.*?</bash-stderr>` +
+		`|&lt;tools-used-before-summary>.*?&lt;/tools-used-before-summary>`)
+	reClaudeHarnessMarker = regexp.MustCompile(`<artifact-content-authored-by-others/>|\[Request interrupted by user[^\]]*\]`)
+	reClaudeTypedWrapper  = regexp.MustCompile(`</?(?:command-name|command-args|bash-input)>`)
+)
+
+// cleanClaudeUserText returns what Bryan typed or pasted into a Claude Code user message, or "" if Claude Code wrote
+// all of it.
+func cleanClaudeUserText(s string) string {
+	s = reClaudeHarnessBlock.ReplaceAllString(s, "")
+	s = reClaudeHarnessMarker.ReplaceAllString(s, "")
+	s = reClaudeTypedWrapper.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
 }
 
 func isClaudeToolResultOnly(raw json.RawMessage) bool {

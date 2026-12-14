@@ -34,7 +34,7 @@ Agents are notoriously bad at self-reporting when they quietly guessed or got ov
 
 When you (or a coordinating agent) look up history:
 - `mem brief` gives you the Manifest tip + the few turns that actually mattered—no transcript scrolling.
-- `mem search` blends **FTS5 BM25 + file-path overlap + prose-only `sqlite-vec` embeddings** via Reciprocal Rank Fusion, boosts decisions/redirects, and **penalizes turns superseded by a later `supersedes_prior` turn** so stale brainstorming stops leaking into new work.
+- `mem search` blends **FTS5 BM25 + file-path overlap + prose-only `sqlite-vec` embeddings** via Reciprocal Rank Fusion (turns holding every query word rank above turns holding some; each hit's snippet shows where it matched), boosts decisions/redirects, and **penalizes turns superseded by a later `supersedes_prior` turn** so stale brainstorming stops leaking into new work.
 - `mem show <TURN_ID> --window 1` hydrates verbatim prose on demand (and logs every call to telemetry so you can spot coordinators bloating on raw transcripts).
 - `mem ui` opens a fast TUI (and Herdr plugin) unifying live panes and historical sessions: Manifest Contract on top, `a` to inspect Execution Anchors, `1–4` to filter the Ledger by decisions/redirects/risks, and `f` to flag any bad judgment straight into your eval set.
 
@@ -50,7 +50,8 @@ Everything lives under `~/.local/share/mem/` (overridable via `MEM_HOME`):
   - `manifests.jsonl` — append-only versioned Manifest revisions.
   - `eval/golden_turns.jsonl` & `eval/golden_queries.jsonl` — frozen local CI datasets.
 - **Derived SQLite WAL DB (`mem.db`):**
-  - `sessions`, `turns`, `turns_fts` (FTS5 BM25), `turns_vec` (`sqlite-vec` `vec0` over prose-only turns with code blocks/diffs/stdout stripped), `judgments`, `manifests`, `git_merges`, `telemetry`, `eval_runs`.
+  - `sessions`, `turns`, `turns_fts` (FTS5 BM25), `turns_vec` (`sqlite-vec` `vec0` over prose-only turns with code blocks/diffs/stdout stripped, one vector per chunk of at most 4000 bytes; pasted text is chunked apart from typed text, and a turn ranks by its nearest chunk), `judgments`, `manifests`, `git_merges`, `telemetry`, `eval_runs`.
+  - Claude Code user turns keep only what was typed or pasted: its system reminders, background-task notices, slash-command and `!` output echoes, interrupt markers and compaction summaries are dropped at ingest, as are the API errors and usage-limit notices Claude Code writes as assistant turns. Pastes keep Claude Code's `<pasted_content>` tags, so the judge sees each paste cut to its start and end beside the words typed around it. A compacted session is read across all its compactions, not only from the last one.
   - **`vec_cache`** — persistent `(content_hash, model_id) -> BLOB` embedding cache that survives `mem rebuild`, so re-indexing never pays to re-embed unchanged prose.
 
 ---
@@ -77,9 +78,13 @@ The sweet spot on a laptop is **local embeddings** (for sub-30 ms `before_agent_
 brew install llama.cpp
 llama-server \
   -hf Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0 \
-  --embeddings --pooling last \
+  --embeddings --pooling last -c 16384 -ub 16384 \
   --host 127.0.0.1 --port 8081
 ```
+
+`-ub` must hold one whole input. mem embeds a turn in chunks of at most 4000 bytes of prose, and cuts any input to
+`embedder.max_input_bytes` (default 16000); a token is at least one byte, so that always fits a 16384-token context.
+With `-c 4096 -ub 4096`, set `max_input_bytes` to 4000.
 
 Configure `~/.local/share/mem/config.json` (keep secrets out of config files—pass API keys via env vars):
 
@@ -104,7 +109,8 @@ Configure `~/.local/share/mem/config.json` (keep secrets out of config files—p
 ```
 
 Other supported providers work out of the box via env or flags:
-- **OpenRouter Decisions / System One** (`baseten/mammoth-1`, `typesafe/jev-1.14`, `jaredpalmer/kev-4b`, or self-hosted Kev): `MEM_JUDGE_PROVIDER=decisions` + `OPENROUTER_API_KEY`
+- **OpenRouter Decisions / System One** (`baseten/mammoth-1`, `typesafe/jev-1.14`, `jaredpalmer/kev-4b`): `MEM_JUDGE_PROVIDER=decisions` + `OPENROUTER_API_KEY`. `judge.openrouter_provider` is sent verbatim as OpenRouter's [provider routing](https://openrouter.ai/docs/features/provider-routing) object, e.g. `{"zdr": true, "data_collection": "deny"}` for zero data retention.
+- **Self-hosted Kev** (`python -m kev.serve --run jaredpalmer/kev-4b --port 8082`, `KEV_DTYPE=fp32` for repeatable scores): `"provider": "decisions"`, `"base_url": "http://127.0.0.1:8082/v1/systemone"`, and the `model` its `GET /v1/models` lists. `OPENROUTER_API_KEY` is only sent to OpenRouter; set `MEM_JUDGE_API_KEY` if the server uses `KEV_API_KEY`.
 - **Google Gemini API** (AI Studio / AI Ultra credits): `MEM_JUDGE_PROVIDER=gemini` (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, etc.) & `MEM_EMBED_PROVIDER=gemini` (`gemini-embedding-001` / `gemini-embedding-2`) + `GEMINI_API_KEY`
 - **Any OpenAI-compatible server** (`llama-server`, Ollama, vLLM, OpenRouter chat): `MEM_JUDGE_PROVIDER=openai` / `MEM_EMBED_PROVIDER=openai`
 
@@ -119,24 +125,38 @@ mem embed --since 30d
 mem stats --since 30d --export ~/.local/share/mem/baseline.json
 ```
 
-### 4. Wire Pi & Herdr
+### 4. Wire Claude Code, Pi & Herdr
 
 Once `baseline.json` is locked:
 
 ```bash
+# Claude Code plugin: a Stop hook that ingests and embeds each session (and judges it under MEM_AUTO_JUDGE=1), plus
+# the mem skill. In Claude Code itself: /plugin install mem --marketplace bry-guy/mem
+claude plugin marketplace add bry-guy/mem
+claude plugin install mem@mem
+
 # Try the Pi extension for one session first
 pi -e ~/dev/mem/extensions/mem.ts
 
-# Install globally as a Pi package (registers mem_brief, mem_search, mem_show, mem_report + async ingest)
+# Install globally as a Pi package (registers mem_brief, mem_search, mem_show, mem_report, the mem skill + async ingest)
 pi install ~/dev/mem
 
-# Optional: enable before_agent_start auto-radar & background judge/embed
+# Optional: enable before_agent_start auto-radar & background judging (new turns are embedded after every ingest)
 export MEM_RADAR=1
 export MEM_AUTO_JUDGE=1
-export MEM_AUTO_EMBED=1
 
-# Optional: link the Herdr plugin (`alt+m` launches `mem ui`, sidebar tokens under `--source mem`)
+# Optional: link the Herdr plugin (a `briefing` popup pane running `mem ui`; sidebar tokens go under `--source mem`)
 herdr plugin link ~/dev/mem
+```
+
+Herdr plugins can't bind keys; add one to `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = "prefix+alt+m"
+type = "popup"
+command = "mem ui"
+description = "mem briefing & ledger"
 ```
 
 ---
@@ -174,3 +194,4 @@ mem replay run --repo-dir ~/dev/your-repo --commit <SHA> --dry-run
 ## Further Reading
 
 - [`docs/canonical-memory-integration.md`](docs/canonical-memory-integration.md) — How `mem`, `pi-observational-memory`, and `pi-canonical-memory` fit together for long-lived Primes.
+- [`docs/harnesses.md`](docs/harnesses.md) — Where Claude Code's and pi's transcripts differ, and what `mem` still can't see in one of them.

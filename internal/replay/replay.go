@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bry-guy/mem/internal/prose"
 	"github.com/bry-guy/mem/internal/store"
 )
 
@@ -174,8 +175,8 @@ func SeedBefore(src *store.Store, dstHome, cutoffTS, embedModel string) (session
 			if t.Timestamp < cutoffTS {
 				kept = append(kept, t)
 				seededTurnIDs[t.TurnID] = true
-				if t.ProseHash != "" {
-					proseHashes[t.ProseHash] = true
+				for _, c := range prose.Chunks(t.Text) {
+					proseHashes[prose.Hash(c)] = true
 				}
 			}
 		}

@@ -66,9 +66,13 @@ func TestDecisionsJudgeAdapter(t *testing.T) {
 			Model     string                    `json:"model"`
 			State     map[string]any            `json:"state"`
 			Questions map[string]map[string]any `json:"questions"`
+			Provider  map[string]any            `json:"provider"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode request: %v", err)
+		}
+		if req.Provider["zdr"] != true {
+			t.Errorf("provider routing not sent: %v", req.Provider)
 		}
 		if req.Model != "baseten/mammoth-1" || len(req.Questions) != len(Signals) {
 			t.Errorf("unexpected request: model=%s qlen=%d", req.Model, len(req.Questions))
@@ -85,7 +89,7 @@ func TestDecisionsJudgeAdapter(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	j := &DecisionsJudge{EndpointURL: srv.URL + "/api/alpha/decisions", Model: "baseten/mammoth-1", APIKey: "k"}
+	j := &DecisionsJudge{EndpointURL: srv.URL + "/api/alpha/decisions", Model: "baseten/mammoth-1", APIKey: "k", Provider: json.RawMessage(`{"zdr":true}`)}
 	res, err := j.JudgeTurn(context.Background(), TurnInput{Turn: store.Turn{TurnID: "t1", Role: "user", ProseText: "Locked SQLite WAL"}})
 	if err != nil {
 		t.Fatal(err)

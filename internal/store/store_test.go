@@ -2,6 +2,8 @@ package store
 
 import (
 	"testing"
+
+	"github.com/bry-guy/mem/internal/prose"
 )
 
 func TestStoreWALFTSVecAndRebuild(t *testing.T) {
@@ -75,25 +77,39 @@ func TestStoreWALFTSVecAndRebuild(t *testing.T) {
 	// Verify sqlite-vec vec0 + vec_cache persistence across ResetDerived
 	v1 := []float32{1, 0, 0, 0}
 	v2 := []float32{0, 1, 0, 0}
-	if err := st.PutVecCache("hash-t1", "test-embed", v1); err != nil {
+	if err := st.PutVecCache(prose.Hash(turns[0].Text), "test-embed", v1); err != nil {
 		t.Fatalf("PutVecCache: %v", err)
 	}
-	if err := st.PutVecCache("hash-t2", "test-embed", v2); err != nil {
+	if err := st.PutVecCache(prose.Hash(turns[1].Text), "test-embed", v2); err != nil {
 		t.Fatalf("PutVecCache: %v", err)
 	}
 	n, err := st.HydrateVecFromCache("test-embed")
 	if err != nil || n != 2 {
 		t.Fatalf("HydrateVecFromCache: n=%d err=%v", n, err)
 	}
-	var nearestRowID int64
+	var nearest string
 	var dist float64
-	err = st.DB.QueryRow(`SELECT turn_rowid, distance FROM turns_vec WHERE embedding MATCH ? AND k = 1`, PackFloat32s(v1)).Scan(&nearestRowID, &dist)
+	err = st.DB.QueryRow(`SELECT chunk_id, distance FROM turns_vec WHERE embedding MATCH ? AND k = 1`, PackFloat32s(v1)).Scan(&nearest, &dist)
 	if err != nil {
 		t.Fatalf("vec0 knn: %v", err)
 	}
-	t1, _ := st.GetTurn("sess-1:t1")
-	if nearestRowID != t1.RowID || dist > 1e-5 {
-		t.Fatalf("unexpected vec0 result: rowid=%d want=%d dist=%f", nearestRowID, t1.RowID, dist)
+	if nearest != "sess-1:t1#0" || dist > 1e-5 {
+		t.Fatalf("unexpected vec0 result: chunk=%s dist=%f", nearest, dist)
+	}
+
+	// Replacing a turn's chunks removes the ones beyond its new count.
+	if err := st.ReplaceTurnVecs(map[string][][]float32{"sess-1:t1": {v1, v2, v1}}); err != nil {
+		t.Fatalf("ReplaceTurnVecs: %v", err)
+	}
+	if err := st.ReplaceTurnVecs(map[string][][]float32{"sess-1:t1": {v2}}); err != nil {
+		t.Fatalf("ReplaceTurnVecs: %v", err)
+	}
+	var chunkCount int
+	if err := st.DB.QueryRow(`SELECT count(*) FROM turns_vec WHERE chunk_id LIKE 'sess-1:t1#%'`).Scan(&chunkCount); err != nil {
+		t.Fatalf("count chunks: %v", err)
+	}
+	if chunkCount != 1 {
+		t.Fatalf("expected 1 chunk for sess-1:t1 after replace, got %d", chunkCount)
 	}
 
 	// Verify Manifests & Judgments survive ResetDerived via JSONL replay
@@ -127,7 +143,7 @@ func TestStoreWALFTSVecAndRebuild(t *testing.T) {
 		t.Fatalf("ResetDerived: %v", err)
 	}
 	// vec_cache & telemetry must survive ResetDerived!
-	if _, ok, err := st.GetVecCache("hash-t1", "test-embed"); err != nil || !ok {
+	if _, ok, err := st.GetVecCache(prose.Hash(turns[0].Text), "test-embed"); err != nil || !ok {
 		t.Fatalf("vec_cache lost on ResetDerived: ok=%v err=%v", ok, err)
 	}
 	var telCount int

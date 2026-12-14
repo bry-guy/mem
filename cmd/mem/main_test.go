@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,5 +81,17 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	radarEmpty := runCmd("radar", "--threshold", "0.05", "quantum banana astrophysics")
 	if strings.TrimSpace(radarEmpty) != "" {
 		t.Fatalf("expected radar abstention, got %q", radarEmpty)
+	}
+}
+
+func TestParseFlagsAfterPositional(t *testing.T) {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	limit := fs.Int("limit", 10, "")
+	repo := fs.String("repo", "", "")
+	if err := parseFlags(fs, []string{"chunk", "embeddings", "--limit", "2", "--repo=mem"}); err != nil {
+		t.Fatal(err)
+	}
+	if *limit != 2 || *repo != "mem" || strings.Join(fs.Args(), " ") != "chunk embeddings" {
+		t.Fatalf("limit=%d repo=%q args=%q", *limit, *repo, fs.Args())
 	}
 }

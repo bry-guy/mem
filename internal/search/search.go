@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bry-guy/mem/internal/embed"
@@ -66,28 +67,39 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 
 	ftsRanks := make(map[string]int)
 	vecRanks := make(map[string]int)
+	// snippets holds the text around each hit's match: FTS5's snippet() for a word match, or the matched chunk for a
+	// vector match deeper in a long turn. A turn's start often says nothing about why it matched.
+	snippets := make(map[string]string)
+	allWords := make(map[string]bool)
 	fileMatches := make(map[string]bool)
 
-	// 1. FTS5 BM25 search
+	// 1. FTS5 BM25 search. Turns holding every query word rank first, then turns holding any: with OR alone, BM25's
+	// length penalty lets a short turn with two common words outrank a long one with the rare word the query is about,
+	// so each word added to a query buried its answer further.
 	ftsExpr := buildFTSQuery(opts.Query)
 	if ftsExpr != "" {
-		q := `SELECT turn_id FROM turns_fts WHERE turns_fts MATCH ?`
-		args := []any{ftsExpr}
-		if opts.Repo != "" {
-			q += ` AND repo = ?`
-			args = append(args, opts.Repo)
-		}
-		q += ` ORDER BY bm25(turns_fts) ASC LIMIT ?`
-		args = append(args, poolLimit)
+		rank := 0
+		for pass, expr := range []string{strings.ReplaceAll(ftsExpr, " OR ", " AND "), ftsExpr} {
+			q := `SELECT turn_id, snippet(turns_fts, 3, '', '', '…', 24) FROM turns_fts WHERE turns_fts MATCH ?`
+			args := []any{expr}
+			if opts.Repo != "" {
+				q += ` AND repo = ?`
+				args = append(args, opts.Repo)
+			}
+			q += ` ORDER BY bm25(turns_fts) ASC LIMIT ?`
+			args = append(args, poolLimit)
 
-		rows, err := st.DB.Query(q, args...)
-		if err == nil {
-			rank := 0
+			rows, err := st.DB.Query(q, args...)
+			if err != nil {
+				continue
+			}
 			for rows.Next() {
-				var tid string
-				if rows.Scan(&tid) == nil {
+				var tid, snip string
+				if rows.Scan(&tid, &snip) == nil && ftsRanks[tid] == 0 {
 					rank++
 					ftsRanks[tid] = rank
+					snippets[tid] = snip
+					allWords[tid] = pass == 0
 				}
 			}
 			_ = rows.Close()
@@ -123,20 +135,25 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			vecs, err := opts.Embedder.Embed(ctx, []string{qProse})
 			if err == nil && len(vecs) == 1 && len(vecs[0]) > 0 {
 				qBlob := store.PackFloat32s(vecs[0])
+				// Rows are chunks of turns (store.ChunkID); a turn ranks by its nearest chunk. Twice the pool leaves room
+				// for turns with several matching chunks.
 				rows, err := st.DB.Query(`
-					SELECT t.turn_id, t.repo, v.distance
+					SELECT t.turn_id, t.repo, v.distance, v.chunk_id
 					FROM turns_vec v
-					JOIN turns t ON t.rowid = v.turn_rowid
+					JOIN turns t ON t.turn_id = substr(v.chunk_id, 1, instr(v.chunk_id, '#') - 1)
 					WHERE v.embedding MATCH ? AND k = ?
 					ORDER BY v.distance ASC
-				`, qBlob, poolLimit)
+				`, qBlob, min(poolLimit*2, 4096))
 				if err == nil {
 					rank := 0
 					for rows.Next() {
-						var tid, repo string
+						var tid, repo, chunkID string
 						var dist float64
-						if rows.Scan(&tid, &repo, &dist) == nil {
+						if rows.Scan(&tid, &repo, &dist, &chunkID) == nil {
 							if opts.Repo != "" && repo != opts.Repo {
+								continue
+							}
+							if _, seen := vecRanks[tid]; seen {
 								continue
 							}
 							// Cosine/L2 distance cutoff prevents unrelated vectors from leaking into abstention queries.
@@ -145,6 +162,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 							}
 							rank++
 							vecRanks[tid] = rank
+							if _, ok := snippets[tid]; !ok && !strings.HasSuffix(chunkID, "#0") {
+								snippets[tid] = chunkID
+							}
 						}
 					}
 					_ = rows.Close()
@@ -192,6 +212,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 		if fileMatches[tid] {
 			score += 1.0 / (rrfK + 5.0)
 		}
+		if allWords[tid] {
+			score += 1.0 / (rrfK + 5.0)
+		}
 		c := &candidate{
 			turn: t,
 			hit: Hit{
@@ -206,7 +229,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 				FTSRank:   ftsRanks[tid],
 				VecRank:   vecRanks[tid],
 				FileMatch: fileMatches[tid],
-				Snippet:   makeSnippet(t, 160),
+				Snippet:   hitSnippet(t, snippets[tid], 160),
 			},
 			judgments: make(map[string]float64),
 		}
@@ -321,6 +344,25 @@ func buildFTSQuery(raw string) string {
 		terms = append(terms, `"`+clean+`"`)
 	}
 	return strings.Join(terms, " OR ")
+}
+
+// hitSnippet is snip, FTS5's snippet() text, or, when snip is a turns_vec chunk id, the start of that chunk; else the
+// turn's start.
+func hitSnippet(t *store.Turn, snip string, maxLen int) string {
+	if i := strings.LastIndexByte(snip, '#'); i >= 0 && snip[:i] == t.TurnID {
+		n, err := strconv.Atoi(snip[i+1:])
+		snip = ""
+		if chunks := prose.Chunks(t.Text); err == nil && n < len(chunks) {
+			snip = "… " + chunks[n]
+		}
+	}
+	if snip = strings.Join(strings.Fields(snip), " "); snip == "" {
+		return makeSnippet(t, maxLen)
+	}
+	if len(snip) > maxLen {
+		snip = strings.ToValidUTF8(snip[:maxLen-1], "") + "…"
+	}
+	return snip
 }
 
 func makeSnippet(t *store.Turn, maxLen int) string {
