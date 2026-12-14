@@ -15,6 +15,8 @@ import (
 
 	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 	_ "github.com/mattn/go-sqlite3"
+
+	"github.com/bry-guy/mem/internal/prose"
 )
 
 var initVecOnce sync.Once
@@ -43,11 +45,11 @@ type Session struct {
 }
 
 type ToolSummary struct {
-	Name      string `json:"name"`
-	Path      string `json:"path,omitempty"`
-	IsError   bool   `json:"is_error,omitempty"`
-	ExitCode  *int   `json:"exit_code,omitempty"`
-	Summary   string `json:"summary,omitempty"`
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	IsError  bool   `json:"is_error,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Summary  string `json:"summary,omitempty"`
 }
 
 type Turn struct {
@@ -328,40 +330,55 @@ func (s *Store) SetMeta(key, value string) error {
 	return err
 }
 
-// EnsureVecTable creates or recreates the turns_vec vec0 virtual table for the given model+dims.
-func (s *Store) EnsureVecTable(modelID string, dims int) error {
+// vecLayout names how turns_vec keys its rows. A table built with another layout (or none recorded) is rebuilt.
+const vecLayout = "chunk-v1"
+
+// ChunkID keys the vector of chunk i of a turn's prose (prose.Chunks) in turns_vec. Keys use the turn id, not the
+// turns rowid, because re-ingesting a session gives its turns new rowids.
+func ChunkID(turnID string, i int) string { return fmt.Sprintf("%s#%d", turnID, i) }
+
+// EnsureVecTable creates turns_vec for the given model and dims, dropping a table built for another model, dims or
+// layout, and reports whether it created one.
+func (s *Store) EnsureVecTable(modelID string, dims int) (bool, error) {
 	if dims <= 0 {
-		return fmt.Errorf("invalid vector dims: %d", dims)
+		return false, fmt.Errorf("invalid vector dims: %d", dims)
 	}
-	curDims, hasDims, err := s.GetMeta("vec_dims")
+	curDims, _, err := s.GetMeta("vec_dims")
 	if err != nil {
-		return err
+		return false, err
 	}
-	curModel, hasModel, err := s.GetMeta("vec_model")
+	curModel, _, err := s.GetMeta("vec_model")
 	if err != nil {
-		return err
+		return false, err
 	}
 	wantDims := fmt.Sprintf("%d", dims)
-	if hasDims && hasModel && curDims == wantDims && curModel == modelID {
-		return nil
+	if curDims == wantDims && curModel == modelID && s.HasVecTable() {
+		return false, nil
 	}
 	if _, err := s.DB.Exec(`DROP TABLE IF EXISTS turns_vec`); err != nil {
-		return fmt.Errorf("drop turns_vec: %w", err)
+		return false, fmt.Errorf("drop turns_vec: %w", err)
 	}
-	ddl := fmt.Sprintf(`CREATE VIRTUAL TABLE turns_vec USING vec0(turn_rowid INTEGER PRIMARY KEY, embedding float[%d])`, dims)
+	ddl := fmt.Sprintf(`CREATE VIRTUAL TABLE turns_vec USING vec0(chunk_id TEXT PRIMARY KEY, embedding float[%d])`, dims)
 	if _, err := s.DB.Exec(ddl); err != nil {
-		return fmt.Errorf("create turns_vec: %w", err)
+		return false, fmt.Errorf("create turns_vec: %w", err)
 	}
-	if err := s.SetMeta("vec_dims", wantDims); err != nil {
-		return err
+	for k, v := range map[string]string{"vec_dims": wantDims, "vec_model": modelID, "vec_layout": vecLayout} {
+		if err := s.SetMeta(k, v); err != nil {
+			return false, err
+		}
 	}
-	return s.SetMeta("vec_model", modelID)
+	return true, nil
 }
 
+// HasVecTable reports whether turns_vec exists with the current layout.
 func (s *Store) HasVecTable() bool {
 	var name string
 	err := s.DB.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='turns_vec'`).Scan(&name)
-	return err == nil && name == "turns_vec"
+	if err != nil || name != "turns_vec" {
+		return false
+	}
+	layout, _, err := s.GetMeta("vec_layout")
+	return err == nil && layout == vecLayout
 }
 
 // ResetDerived clears rebuildable tables (sessions, turns, turns_fts, turns_vec, judgments, manifests)
@@ -370,7 +387,7 @@ func (s *Store) ResetDerived() error {
 	stmts := []string{
 		`DELETE FROM turns_fts;`,
 		`DROP TABLE IF EXISTS turns_vec;`,
-		`DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model');`,
+		`DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_layout');`,
 		`DELETE FROM judgments;`,
 		`DELETE FROM manifests;`,
 		`DELETE FROM turns;`,
@@ -509,16 +526,45 @@ func (s *Store) PutVecCache(contentHash, modelID string, vec []float32) error {
 	return err
 }
 
-func (s *Store) UpsertTurnVec(turnRowID int64, vec []float32) error {
-	blob := PackFloat32s(vec)
-	if _, err := s.DB.Exec(`DELETE FROM turns_vec WHERE turn_rowid = ?`, turnRowID); err != nil {
+// ReplaceTurnVecs sets each turn's chunk vectors in turns_vec, in order, and removes any chunks a turn had beyond its
+// new count. A turn's chunks are always written as one complete set, so its keys run from #0 with no gaps.
+func (s *Store) ReplaceTurnVecs(byTurn map[string][][]float32) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.DB.Exec(`INSERT INTO turns_vec(turn_rowid, embedding) VALUES(?, ?)`, turnRowID, blob)
-	return err
+	defer func() { _ = tx.Rollback() }()
+	del, err := tx.Prepare(`DELETE FROM turns_vec WHERE chunk_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer del.Close()
+	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, embedding) VALUES(?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer ins.Close()
+	for turnID, vecs := range byTurn {
+		for i := 0; ; i++ {
+			r, err := del.Exec(ChunkID(turnID, i))
+			if err != nil {
+				return err
+			}
+			if n, err := r.RowsAffected(); err != nil || n == 0 {
+				break
+			}
+		}
+		for i, v := range vecs {
+			if _, err := ins.Exec(ChunkID(turnID, i), PackFloat32s(v)); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
-// HydrateVecFromCache loads cached embeddings for the given model into turns_vec without calling the embedder.
+// HydrateVecFromCache rebuilds turns_vec for the given model from vec_cache without calling the embedder, and returns
+// how many turns it indexed. A turn with any chunk missing from the cache is left out until it is embedded.
 func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 	var dims int
 	err := s.DB.QueryRow(`SELECT dims FROM vec_cache WHERE model_id = ? LIMIT 1`, modelID).Scan(&dims)
@@ -528,32 +574,31 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.EnsureVecTable(modelID, dims); err != nil {
+	if _, err := s.EnsureVecTable(modelID, dims); err != nil {
 		return 0, err
 	}
-	rows, err := s.DB.Query(`
-		SELECT t.rowid, vc.vec
-		FROM turns t
-		JOIN vec_cache vc ON vc.content_hash = t.prose_hash AND vc.model_id = ?
-		WHERE t.prose_hash != ''
-	`, modelID)
+	rows, err := s.DB.Query(`SELECT turn_id, text FROM turns WHERE prose_hash != ''`)
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-
 	type item struct {
-		rowid int64
-		blob  []byte
+		turnID string
+		hashes []string
 	}
 	var items []item
 	for rows.Next() {
-		var it item
-		if err := rows.Scan(&it.rowid, &it.blob); err != nil {
+		var turnID, text string
+		if err := rows.Scan(&turnID, &text); err != nil {
+			_ = rows.Close()
 			return 0, err
+		}
+		it := item{turnID: turnID}
+		for _, c := range prose.Chunks(text) {
+			it.hashes = append(it.hashes, prose.Hash(c))
 		}
 		items = append(items, it)
 	}
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
@@ -566,20 +611,42 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 	if _, err := tx.Exec(`DELETE FROM turns_vec`); err != nil {
 		return 0, err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO turns_vec(turn_rowid, embedding) VALUES(?, ?)`)
+	get, err := tx.Prepare(`SELECT vec FROM vec_cache WHERE content_hash = ? AND model_id = ?`)
 	if err != nil {
 		return 0, err
 	}
-	defer stmt.Close()
+	defer get.Close()
+	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, embedding) VALUES(?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer ins.Close()
+	n := 0
 	for _, it := range items {
-		if _, err := stmt.Exec(it.rowid, it.blob); err != nil {
-			return 0, err
+		var blobs [][]byte
+		for _, h := range it.hashes {
+			var blob []byte
+			if err := get.QueryRow(h, modelID).Scan(&blob); err == sql.ErrNoRows {
+				break
+			} else if err != nil {
+				return 0, err
+			}
+			blobs = append(blobs, blob)
 		}
+		if len(blobs) == 0 || len(blobs) != len(it.hashes) {
+			continue
+		}
+		for i, b := range blobs {
+			if _, err := ins.Exec(ChunkID(it.turnID, i), b); err != nil {
+				return 0, err
+			}
+		}
+		n++
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	return len(items), nil
+	return n, nil
 }
 
 // AppendJudgments appends judgments to the immutable judgments.jsonl log AND upserts them into SQLite.

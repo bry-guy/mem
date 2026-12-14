@@ -1,8 +1,10 @@
 package ingest
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bry-guy/mem/internal/store"
@@ -66,6 +68,47 @@ func TestParseClaudeToolResultFold(t *testing.T) {
 	}
 	if turns[1].LastExitCode == nil || *turns[1].LastExitCode != 1 {
 		t.Fatalf("expected exit code 1 from error tool_result, got %v", turns[1].LastExitCode)
+	}
+}
+
+func TestParseClaudeDropsHarnessText(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "claude.jsonl")
+	entry := func(uuid, parent, extra, content string) string {
+		par := "null"
+		if parent != "" {
+			par = `"` + parent + `"`
+		}
+		c, _ := json.Marshal(content)
+		return `{"type":"user","uuid":"` + uuid + `","parentUuid":` + par + extra + `,"sessionId":"cl-2","cwd":"/tmp","timestamp":"2026-12-10T11:00:00Z","message":{"role":"user","content":` + string(c) + `}}` + "\n"
+	}
+	lines := entry("u1", "", "", "<system-reminder>ignore me</system-reminder>Fix the parser") +
+		entry("m1", "u1", `,"isMeta":true`, "Base directory for this skill: /tmp/skill") +
+		entry("n1", "m1", "", "<task-notification><task-id>b1</task-id><status>completed</status></task-notification>") +
+		entry("c1", "n1", "", "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>PR 12</command-args>") +
+		entry("i1", "c1", "", "[Request interrupted by user for tool use]") +
+		`{"type":"system","subtype":"compact_boundary","uuid":"b1","parentUuid":null,"logicalParentUuid":"never-written","sessionId":"cl-2","timestamp":"2026-12-10T11:00:00Z"}` + "\n" +
+		entry("s1", "b1", `,"isCompactSummary":true`, "This session is being continued from a previous conversation that ran out of context.") +
+		entry("u2", "s1", "", "<artifact-content-authored-by-others/>\n<pasted_content id=\"p1\">panic: nil map</pasted_content> what broke?") +
+		`{"type":"assistant","uuid":"a1","parentUuid":"u2","sessionId":"cl-2","timestamp":"2026-12-10T11:00:00Z","isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your individual spend limit"}]}}` + "\n"
+	if err := os.WriteFile(p, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, turns, err := ParseClaudeFile(p, map[string]gitInfo{})
+	if err != nil {
+		t.Fatalf("ParseClaudeFile: %v", err)
+	}
+	var texts []string
+	for _, tr := range turns {
+		texts = append(texts, tr.Text)
+	}
+	if len(turns) != 3 || turns[0].Text != "Fix the parser" ||
+		!strings.Contains(turns[1].Text, "/review") || !strings.Contains(turns[1].Text, "PR 12") || strings.Contains(turns[1].Text, "command-") ||
+		turns[2].Text != `<pasted_content id="p1">panic: nil map</pasted_content> what broke?` {
+		t.Fatalf("unexpected turns: %q", texts)
+	}
+	if turns[2].ProseText != "panic: nil map what broke?" {
+		t.Fatalf("ProseText = %q", turns[2].ProseText)
 	}
 }
 

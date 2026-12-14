@@ -25,3 +25,28 @@ func TestGeminiPresetFromEnv(t *testing.T) {
 		t.Fatalf("unexpected gemini embed config: %+v", cfg.Embedder)
 	}
 }
+
+func TestOpenRouterKeyOnlyGoesToOpenRouter(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "or-key")
+	t.Setenv("MEM_JUDGE_PROVIDER", "decisions")
+	t.Setenv("MEM_JUDGE_API_KEY", "")
+	t.Setenv("MEM_JUDGE_MODEL", "")
+
+	t.Setenv("MEM_JUDGE_URL", "")
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Judge.BaseURL != OpenRouterDecisionsBaseURL || cfg.Judge.APIKey != "or-key" {
+		t.Fatalf("default decisions judge should use OpenRouter with its key: %+v", cfg.Judge)
+	}
+
+	t.Setenv("MEM_JUDGE_URL", "http://127.0.0.1:8082/v1/systemone")
+	cfg, err = Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Judge.APIKey != "" {
+		t.Fatalf("OpenRouter key sent to a self-hosted judge: %+v", cfg.Judge)
+	}
+}

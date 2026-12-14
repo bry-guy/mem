@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bry-guy/mem/internal/config"
+	"github.com/bry-guy/mem/internal/prose"
 	"github.com/bry-guy/mem/internal/store"
 )
 
@@ -100,16 +101,18 @@ func NewFromConfig(cfg config.JudgeConfig) Judge {
 			EndpointURL: endpoint,
 			Model:       model,
 			APIKey:      cfg.APIKey,
+			Provider:    cfg.OpenRouterProvider,
 			Client:      &http.Client{Timeout: 60 * time.Second},
 		}
 	case "heuristic", "mock", "offline":
 		return &HeuristicJudge{Model: "heuristic-v1"}
 	default:
 		return &OpenAIJudge{
-			BaseURL: strings.TrimRight(cfg.BaseURL, "/"),
-			Model:   cfg.Model,
-			APIKey:  cfg.APIKey,
-			Client:  &http.Client{Timeout: 90 * time.Second},
+			BaseURL:  strings.TrimRight(cfg.BaseURL, "/"),
+			Model:    cfg.Model,
+			APIKey:   cfg.APIKey,
+			Provider: cfg.OpenRouterProvider,
+			Client:   &http.Client{Timeout: 90 * time.Second},
 		}
 	}
 }
@@ -142,10 +145,11 @@ func ToStoreJudgments(in TurnInput, res *Result) []store.Judgment {
 
 // OpenAIJudge calls POST <BaseURL>/chat/completions (compatible with llama-server, Ollama, vLLM, MLX-LM, OpenAI).
 type OpenAIJudge struct {
-	BaseURL string
-	Model   string
-	APIKey  string
-	Client  *http.Client
+	BaseURL  string
+	Model    string
+	APIKey   string
+	Provider json.RawMessage // OpenRouter provider routing, sent as "provider" when set
+	Client   *http.Client
 }
 
 func (j *OpenAIJudge) ModelID() string {
@@ -169,6 +173,9 @@ func (j *OpenAIJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, err
 			{"role": "system", "content": sysPrompt},
 			{"role": "user", "content": userPrompt},
 		},
+	}
+	if len(j.Provider) > 0 {
+		payload["provider"] = j.Provider
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -228,6 +235,7 @@ type DecisionsJudge struct {
 	EndpointURL string
 	Model       string
 	APIKey      string
+	Provider    json.RawMessage // OpenRouter provider routing, sent as "provider" when set
 	Client      *http.Client
 }
 
@@ -246,15 +254,11 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 			"instructions": s.Description,
 		}
 	}
-	bodyText := in.Turn.ProseText
-	if bodyText == "" {
-		bodyText = in.Turn.Text
-	}
 	state := map[string]any{
 		"role":      in.Turn.Role,
 		"seq":       in.Turn.Seq,
 		"repo":      in.Turn.Repo,
-		"turn_text": truncate(bodyText, 2400),
+		"turn_text": prose.HeadTail(judgeBody(in.Turn), 2400),
 	}
 	if in.PrevSnippet != "" {
 		state["previous_turn"] = in.PrevSnippet
@@ -270,6 +274,9 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 		"model":     j.ModelID(),
 		"state":     state,
 		"questions": questions,
+	}
+	if len(j.Provider) > 0 {
+		payload["provider"] = j.Provider
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -466,7 +473,7 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 		if t.Seq > 1 {
 			win, _ := st.GetTurnsWindow(t.SessionID, t.Seq-1, 0)
 			if len(win) > 0 {
-				prevSnippet = truncate(win[0].ProseText, 240)
+				prevSnippet = prose.HeadTail(judgeBody(win[0]), 240)
 			}
 		}
 		pending = append(pending, TurnInput{Turn: *t, PrevSnippet: prevSnippet})
@@ -547,11 +554,7 @@ func buildUserPrompt(in TurnInput) string {
 	if in.PrevSnippet != "" {
 		fmt.Fprintf(&b, "previous_turn: %s\n", in.PrevSnippet)
 	}
-	body := in.Turn.ProseText
-	if body == "" {
-		body = in.Turn.Text
-	}
-	fmt.Fprintf(&b, "turn_text:\n%s\n", truncate(body, 2000))
+	fmt.Fprintf(&b, "turn_text:\n%s\n", prose.HeadTail(judgeBody(in.Turn), 2000))
 	return b.String()
 }
 
@@ -632,5 +635,25 @@ func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "…"
+	return strings.ToValidUTF8(s[:maxLen], "") + "…"
+}
+
+// judgeBody is the turn text a judge reads: typed prose whole, and each paste cut to its start and end, so a long
+// paste can't push out what Bryan typed around it.
+func judgeBody(t store.Turn) string {
+	var parts []string
+	for _, seg := range prose.Segments(t.Text) {
+		p := prose.Strip(seg.Text)
+		if p == "" {
+			continue
+		}
+		if seg.Pasted {
+			p = "[pasted: " + prose.HeadTail(p, 300) + "]"
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return t.Text
+	}
+	return strings.Join(parts, " ")
 }

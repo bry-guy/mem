@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bry-guy/mem/internal/config"
+	"github.com/bry-guy/mem/internal/prose"
 	"github.com/bry-guy/mem/internal/store"
 )
 
@@ -35,29 +36,32 @@ func NewFromConfig(cfg config.EmbedderConfig) Embedder {
 			model = "gemini-embedding-001"
 		}
 		return &OpenAIEmbedder{
-			BaseURL: base,
-			Model:   model,
-			APIKey:  cfg.APIKey,
-			Client:  &http.Client{Timeout: 60 * time.Second},
+			BaseURL:       base,
+			Model:         model,
+			APIKey:        cfg.APIKey,
+			MaxInputBytes: cfg.MaxInputBytes,
+			Client:        &http.Client{Timeout: 60 * time.Second},
 		}
 	case "local-hash", "hash", "test", "mock":
 		return NewLocalHashEmbedder(cfg.Model, 64)
 	default:
 		return &OpenAIEmbedder{
-			BaseURL: strings.TrimRight(cfg.BaseURL, "/"),
-			Model:   cfg.Model,
-			APIKey:  cfg.APIKey,
-			Client:  &http.Client{Timeout: 60 * time.Second},
+			BaseURL:       strings.TrimRight(cfg.BaseURL, "/"),
+			Model:         cfg.Model,
+			APIKey:        cfg.APIKey,
+			MaxInputBytes: cfg.MaxInputBytes,
+			Client:        &http.Client{Timeout: 60 * time.Second},
 		}
 	}
 }
 
 // OpenAIEmbedder calls POST <BaseURL>/embeddings (llama.cpp llama-server, Ollama, OpenAI).
 type OpenAIEmbedder struct {
-	BaseURL string
-	Model   string
-	APIKey  string
-	Client  *http.Client
+	BaseURL       string
+	Model         string
+	APIKey        string
+	MaxInputBytes int // each text is cut to this many bytes when > 0
+	Client        *http.Client
 }
 
 func (e *OpenAIEmbedder) ModelID() string {
@@ -70,6 +74,16 @@ func (e *OpenAIEmbedder) ModelID() string {
 func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
+	}
+	if e.MaxInputBytes > 0 {
+		cut := make([]string, len(texts))
+		for i, t := range texts {
+			if len(t) > e.MaxInputBytes {
+				t = strings.ToValidUTF8(t[:e.MaxInputBytes], "") // drops a rune split by the cut
+			}
+			cut[i] = t
+		}
+		texts = cut
 	}
 	payload := map[string]any{
 		"model": e.ModelID(),
@@ -201,22 +215,23 @@ type IndexOptions struct {
 }
 
 type IndexResult struct {
-	ModelID    string `json:"model_id"`
-	Dims       int    `json:"dims"`
-	CacheHits  int    `json:"cache_hits"`
-	Computed   int    `json:"computed"`
-	Indexed    int    `json:"indexed"`
-	Skipped    int    `json:"skipped"`
+	ModelID   string `json:"model_id"`
+	Dims      int    `json:"dims"`
+	CacheHits int    `json:"cache_hits"`
+	Computed  int    `json:"computed"`
+	Indexed   int    `json:"indexed"`
+	Skipped   int    `json:"skipped"`
 }
 
-// IndexTurns embeds prose-only turns using vec_cache first, then hydrates sqlite-vec turns_vec.
+// IndexTurns embeds each turn's prose chunks (prose.Chunks), using vec_cache first, and writes them to turns_vec.
+// Indexed and Skipped count turns; CacheHits and Computed count chunks.
 func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOptions) (*IndexResult, error) {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 32
 	}
 	modelID := emb.ModelID()
 
-	q := `SELECT rowid, prose_text, prose_hash FROM turns WHERE prose_hash != ''`
+	q := `SELECT turn_id, text FROM turns WHERE prose_hash != ''`
 	var args []any
 	if opts.SessionID != "" {
 		q += ` AND session_id = ?`
@@ -232,22 +247,28 @@ func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOp
 	}
 	defer rows.Close()
 
-	type rowItem struct {
-		rowid int64
-		prose string
-		hash  string
+	type turnItem struct {
+		turnID string
+		chunks []string
+		hashes []string
 	}
-	var items []rowItem
+	var items []turnItem
 	for rows.Next() {
-		var it rowItem
-		if err := rows.Scan(&it.rowid, &it.prose, &it.hash); err != nil {
+		var it turnItem
+		var text string
+		if err := rows.Scan(&it.turnID, &text); err != nil {
 			return nil, err
+		}
+		it.chunks = prose.Chunks(text)
+		for _, c := range it.chunks {
+			it.hashes = append(it.hashes, prose.Hash(c))
 		}
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	_ = rows.Close()
 
 	res := &IndexResult{ModelID: modelID}
 	type missItem struct {
@@ -259,21 +280,23 @@ func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOp
 	vecs := make(map[string][]float32)
 
 	for _, it := range items {
-		if _, ok := vecs[it.hash]; ok {
-			res.CacheHits++
-			continue
-		}
-		v, ok, err := st.GetVecCache(it.hash, modelID)
-		if err != nil {
-			return nil, err
-		}
-		if ok && len(v) > 0 {
-			vecs[it.hash] = v
-			res.Dims = len(v)
-			res.CacheHits++
-		} else if !missSeen[it.hash] {
-			missSeen[it.hash] = true
-			misses = append(misses, missItem{hash: it.hash, prose: it.prose})
+		for i, h := range it.hashes {
+			if _, ok := vecs[h]; ok {
+				res.CacheHits++
+				continue
+			}
+			v, ok, err := st.GetVecCache(h, modelID)
+			if err != nil {
+				return nil, err
+			}
+			if ok && len(v) > 0 {
+				vecs[h] = v
+				res.Dims = len(v)
+				res.CacheHits++
+			} else if !missSeen[h] {
+				missSeen[h] = true
+				misses = append(misses, missItem{hash: h, prose: it.chunks[i]})
+			}
 		}
 	}
 
@@ -304,19 +327,36 @@ func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOp
 	if res.Dims == 0 {
 		return res, nil
 	}
-	if err := st.EnsureVecTable(modelID, res.Dims); err != nil {
+	recreated, err := st.EnsureVecTable(modelID, res.Dims)
+	if err != nil {
 		return nil, err
 	}
+	if recreated {
+		// A new table holds nothing yet: fill it for every turn whose chunks are cached, not only the ones selected.
+		n, err := st.HydrateVecFromCache(modelID)
+		if err != nil {
+			return nil, err
+		}
+		res.Indexed = n
+		return res, nil
+	}
+	byTurn := make(map[string][][]float32)
 	for _, it := range items {
-		v, ok := vecs[it.hash]
-		if !ok || len(v) != res.Dims {
+		tv := make([][]float32, 0, len(it.hashes))
+		for _, h := range it.hashes {
+			if v := vecs[h]; len(v) == res.Dims {
+				tv = append(tv, v)
+			}
+		}
+		if len(tv) == 0 || len(tv) != len(it.hashes) {
 			res.Skipped++
 			continue
 		}
-		if err := st.UpsertTurnVec(it.rowid, v); err != nil {
-			return nil, err
-		}
-		res.Indexed++
+		byTurn[it.turnID] = tv
 	}
+	if err := st.ReplaceTurnVecs(byTurn); err != nil {
+		return nil, err
+	}
+	res.Indexed = len(byTurn)
 	return res, nil
 }

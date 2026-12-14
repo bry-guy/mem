@@ -120,7 +120,7 @@ func cmdIngest(args []string, globalHome string, globalJSON bool, out io.Writer)
 	repoDir := fs.String("repo-dir", "", "comma-separated extra git repo dirs to snapshot")
 	noGit := fs.Bool("no-git", false, "skip git main/demo merge snapshot")
 	force := fs.Bool("force", false, "re-ingest even unchanged files")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -169,7 +169,7 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	active := fs.Bool("active", false, "list recent/active sessions")
 	repo := fs.String("repo", "", "filter by repo")
 	limit := fs.Int("limit", 15, "max sessions")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -254,7 +254,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	modeStr := fs.String("mode", string(search.ModeFull), "search mode: fts | fts+vec | fts+vec+judge")
 	limit := fs.Int("limit", 10, "max hits")
 	minScore := fs.Float64("min-score", 0, "minimum RRF score threshold")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -320,7 +320,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	file := fs.String("file", "", "optional active file")
 	limit := fs.Int("limit", 0, "max pointers (default from config: 5)")
 	threshold := fs.Float64("threshold", -1, "abstention score threshold")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -380,7 +380,7 @@ func cmdShow(args []string, globalHome string, globalJSON bool, out io.Writer) e
 	home := fs.String("home", globalHome, "mem data dir")
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
 	window := fs.Int("window", 0, "surrounding turns before/after")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -450,7 +450,7 @@ func cmdReport(args []string, globalHome string, globalJSON bool, in io.Reader, 
 	deadEnds := fs.String("dead-ends", "", "comma-separated dead_ends (agent anchor)")
 	cwd := fs.String("cwd", "", "working directory for deterministic git anchors (defaults to cwd)")
 	fromStdin := fs.Bool("stdin", false, "read full Manifest JSON payload from stdin")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -560,7 +560,7 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	repo := fs.String("repo", "", "filter by repo")
 	exportPath := fs.String("export", "", "export baseline JSON snapshot to path")
 	comparePath := fs.String("compare", "", "compare current stats against baseline JSON file")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -646,7 +646,7 @@ func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	concurrency := fs.Int("concurrency", 4, "parallel judge worker requests")
 	provider := fs.String("provider", "", "override judge provider (decisions|mammoth|jev|openai|gemini|heuristic)")
 	model := fs.String("model", "", "override judge model")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -706,7 +706,7 @@ func cmdEmbed(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	batch := fs.Int("batch", 32, "batch size")
 	provider := fs.String("provider", "", "override embedder provider (openai|gemini|local-hash)")
 	model := fs.String("model", "", "override embedder model")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -768,7 +768,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 	judgeMod := fs.String("judge-model", "", "override judge model")
 	embedProv := fs.String("embed-provider", "", "override embedder provider (openai|gemini|local-hash)")
 	embedMod := fs.String("embed-model", "", "override embedder model")
-	if err := fs.Parse(rest); err != nil {
+	if err := parseFlags(fs, rest); err != nil {
 		return err
 	}
 
@@ -988,7 +988,7 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 	dryRun := fs.Bool("dry-run", false, "prepare pinned worktree and seeded mem.db without running agent")
 	keep := fs.Bool("keep", false, "keep temporary replay worktrees after finishing")
 	limit := fs.Int("limit", 15, "max candidate commits for `mem replay list`")
-	if err := fs.Parse(rest); err != nil {
+	if err := parseFlags(fs, rest); err != nil {
 		return err
 	}
 
@@ -1062,7 +1062,7 @@ func cmdUI(args []string, globalHome string) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
 	repo := fs.String("repo", "", "filter by repo")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	cfg, st, err := openStore(*home)
@@ -1078,7 +1078,7 @@ func cmdRebuild(args []string, globalHome string, globalJSON bool, out io.Writer
 	home := fs.String("home", globalHome, "mem data dir")
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
 	noGit := fs.Bool("no-git", false, "skip git merge refresh")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -1174,4 +1174,20 @@ Commands:
   ui       Launch unified Herdr-ready Briefing & Judgment TUI
   rebuild  Rebuild mem.db from immutable logs while preserving vec_cache & telemetry
 `)
+}
+
+// parseFlags parses fs from args, letting flags follow positional arguments (`mem search "query" --limit 5`, as the
+// skill documents). flag.Parse alone stops at the first positional argument and leaves the flags after it in the query.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			return fs.Parse(append([]string{"--"}, pos...))
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
 }

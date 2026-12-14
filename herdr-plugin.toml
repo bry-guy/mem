@@ -1,13 +1,12 @@
-[plugin]
+id = "mem"
 name = "mem"
 version = "0.1.0"
+min_herdr_version = "0.9.5"
 description = "Human-on-the-loop Ledger, Manifest briefing, and judgment triage for coding agents"
+platforms = ["linux", "macos"]
 
-[commands.briefing]
+[[panes]]
+id = "briefing"
 title = "mem Briefing & Ledger Picker"
+placement = "popup"
 command = ["mem", "ui"]
-hotkey = "alt+m"
-
-[sidebar]
-source = "mem"
-max_token_length = 80
