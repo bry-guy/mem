@@ -5,9 +5,10 @@
   "type": "module",
   "keywords": ["pi-package", "pi", "memory", "herdr"],
   "license": "MIT",
-  "files": ["extensions", "herdr-plugin.toml", "README.md"],
+  "files": ["extensions", "skills", "herdr-plugin.toml", "README.md"],
   "pi": {
-    "extensions": ["./extensions/mem.ts"]
+    "extensions": ["./extensions/mem.ts"],
+    "skills": ["./skills"]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

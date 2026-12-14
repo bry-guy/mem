@@ -1,0 +1,16 @@
+{
+  "name": "mem",
+  "owner": {
+    "name": "Bryan Smith"
+  },
+  "plugins": [
+    {
+      "name": "mem",
+      "source": "./",
+      "description": "Adds each Claude Code session to mem's Ledger as it runs, and a skill for searching it and briefing past sessions"
+    }
+  ],
+  "metadata": {
+    "description": "mem: a Ledger of Claude Code and pi sessions for coding agents to search"
+  }
+}

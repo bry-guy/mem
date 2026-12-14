@@ -125,15 +125,20 @@ mem embed --since 30d
 mem stats --since 30d --export ~/.local/share/mem/baseline.json
 ```
 
-### 4. Wire Pi & Herdr
+### 4. Wire Claude Code, Pi & Herdr
 
 Once `baseline.json` is locked:
 
 ```bash
+# Claude Code plugin: a Stop hook that ingests and embeds each session (and judges it under MEM_AUTO_JUDGE=1), plus
+# the mem skill. In Claude Code itself: /plugin install mem --marketplace bry-guy/mem
+claude plugin marketplace add bry-guy/mem
+claude plugin install mem@mem
+
 # Try the Pi extension for one session first
 pi -e ~/dev/mem/extensions/mem.ts
 
-# Install globally as a Pi package (registers mem_brief, mem_search, mem_show, mem_report + async ingest)
+# Install globally as a Pi package (registers mem_brief, mem_search, mem_show, mem_report, the mem skill + async ingest)
 pi install ~/dev/mem
 
 # Optional: enable before_agent_start auto-radar & background judging (new turns are embedded after every ingest)
