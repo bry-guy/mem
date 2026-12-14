@@ -394,13 +394,14 @@ func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, er
 
 // JudgeStore runs the judge over matching unjudged turns, appending to judgments.jsonl and mem.db.
 type RunOptions struct {
-	SessionID   string
-	TurnID      string
-	SinceISO    string
-	Limit       int
-	Force       bool
-	ProseOnly   bool // skip pure tool-call hops that have empty prose and exit_code 0/nil
-	Concurrency int  // parallel judge requests (default 4)
+	DeferToolTail bool
+	SessionID     string
+	TurnID        string
+	SinceISO      string
+	Limit         int
+	Force         bool
+	ProseOnly     bool // skip pure tool-call hops that have empty prose and exit_code 0/nil
+	Concurrency   int  // parallel judge requests (default 4)
 }
 
 type RunResult struct {
@@ -427,6 +428,10 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 	if opts.SessionID != "" {
 		q += ` AND session_id = ?`
 		args = append(args, opts.SessionID)
+		if opts.DeferToolTail {
+			q += ` AND NOT (role = 'assistant' AND tools_json != '[]' AND seq = (SELECT MAX(seq) FROM turns WHERE session_id = ?))`
+			args = append(args, opts.SessionID)
+		}
 	}
 	if opts.SinceISO != "" {
 		q += ` AND ts >= ?`

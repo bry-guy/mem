@@ -69,6 +69,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return nil
 	case "ingest":
 		return cmdIngest(rest, globalHome, globalJSON, stdout)
+	case "refresh":
+		return cmdRefresh(rest, globalHome, stdout)
 	case "brief":
 		return cmdBrief(rest, globalHome, globalJSON, stdout)
 	case "search":
@@ -82,7 +84,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "stats":
 		return cmdStats(rest, globalHome, globalJSON, stdout)
 	case "judge":
-		return cmdJudge(rest, globalHome, globalJSON, stdout)
+		return cmdJudge(rest, globalHome, globalJSON, stdout, false)
 	case "embed":
 		return cmdEmbed(rest, globalHome, globalJSON, stdout)
 	case "eval":
@@ -633,7 +635,7 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	return nil
 }
 
-func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer) error {
+func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, deferToolTail bool) error {
 	fs := flag.NewFlagSet("judge", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
@@ -679,13 +681,14 @@ func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer) 
 
 	j := judge.NewFromConfig(cfg.Judge)
 	res, err := judge.RunOverStore(context.Background(), st, j, judge.RunOptions{
-		SessionID:   *sessionID,
-		TurnID:      *turnID,
-		SinceISO:    sinceISO,
-		Limit:       *limit,
-		Force:       *force,
-		ProseOnly:   *proseOnly,
-		Concurrency: *concurrency,
+		DeferToolTail: deferToolTail,
+		SessionID:     *sessionID,
+		TurnID:        *turnID,
+		SinceISO:      sinceISO,
+		Limit:         *limit,
+		Force:         *force,
+		ProseOnly:     *proseOnly,
+		Concurrency:   *concurrency,
 	})
 	if err != nil {
 		return err
@@ -1161,6 +1164,7 @@ Usage:
 
 Commands:
   ingest   Backfill/sync Pi & Claude Code JSONL transcripts + git main/demo merges
+  refresh  Ingest one active transcript, then embed and optionally judge the session
   brief    Show current Manifest tip + top judgment turn coordinates (or --active list)
   search   Hybrid search (FTS5 BM25 + file overlap + sqlite-vec RRF + supersession)
   radar    Return 3-5 one-line turn pointers when score clears abstention threshold
