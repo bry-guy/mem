@@ -1,0 +1,25 @@
+[tools]
+go = "1.26.0"
+node = "24.14.1"
+
+[tasks.build]
+description = "Build the mem CLI binary into ./bin/mem"
+run = "CGO_ENABLED=1 go build -tags 'fts5' -o bin/mem ./cmd/mem"
+
+[tasks.test]
+description = "Run all Go tests"
+run = "CGO_ENABLED=1 go test -tags 'fts5' ./..."
+
+[tasks.install]
+description = "Install mem into GOPATH/bin"
+run = "CGO_ENABLED=1 go install -tags 'fts5' ./cmd/mem"
+
+[tasks.ingest]
+description = "Run Phase 0 transcript and git backfill"
+run = "./bin/mem ingest"
+depends = ["build"]
+
+[tasks.baseline]
+description = "Capture 30-day baseline snapshot to ~/.local/share/mem/baseline.json"
+run = "./bin/mem stats --since 30d --export ~/.local/share/mem/baseline.json"
+depends = ["ingest"]

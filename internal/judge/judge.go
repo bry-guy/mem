@@ -1,0 +1,636 @@
+package judge
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bry-guy/mem/internal/config"
+	"github.com/bry-guy/mem/internal/store"
+)
+
+// SignalDef defines one Noul discourse/execution signal or triage gate (Checkpoint v4).
+type SignalDef struct {
+	ID          string `json:"id"`
+	Category    string `json:"category"` // "signal" | "triage"
+	Description string `json:"description"`
+}
+
+// Signals lists the 8 dogfooded signals + 2 coordinator triage gates from Checkpoint v4.
+var Signals = []SignalDef{
+	{ID: "sets_direction", Category: "signal", Description: "Introduces or fundamentally reframes the goal, north star, or hard constraints."},
+	{ID: "redirects_or_overrules", Category: "signal", Description: "Pushes back, trims scope, rejects a proposal, or overrides an agent choice."},
+	{ID: "commits_decision", Category: "signal", Description: "Locks an architectural, tooling, or implementation choice moving forward."},
+	{ID: "supersedes_prior", Category: "signal", Description: "Invalidates or replaces an earlier decision, design, or file approach."},
+	{ID: "flags_assumption_or_risk", Category: "signal", Description: "States an unverified assumption, tradeoff, blind spot, or failure mode."},
+	{ID: "verifies_with_evidence", Category: "signal", Description: "Backs a claim with measurements, benchmarks, test runs, or screenshots."},
+	{ID: "delivers_milestone", Category: "signal", Description: "Produces a concrete artifact, checkpoint, diff, passing test, or handoff."},
+	{ID: "signals_friction", Category: "signal", Description: "Detects a blocker, retry loop, context loss, or coordination breakdown."},
+	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires deterministic proof (tests, screenshot, benchmark) before merge."},
+	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action (schema/data migration, deleting tests, public API break, infra/secrets)."},
+}
+
+const promptVersion = "checkpoint-v4-signals-v1"
+
+// SchemaHash uniquely identifies the current signal schema + prompt version.
+func SchemaHash() string {
+	b, _ := json.Marshal(Signals)
+	sum := sha256.Sum256(append([]byte(promptVersion+":"), b...))
+	return hex.EncodeToString(sum[:8])
+}
+
+type TurnInput struct {
+	Turn        store.Turn
+	PrevSnippet string // brief prior turn context for supersession/redirect detection
+}
+
+type Result struct {
+	Model      string
+	SchemaHash string
+	Scores     map[string]float64            // signal_id -> probability [0, 1]
+	Probs      map[string]map[string]float64 // signal_id -> {"yes": p, "no": 1-p}
+}
+
+// Judge is the pluggable external decision-model interface.
+type Judge interface {
+	ModelID() string
+	JudgeTurn(ctx context.Context, in TurnInput) (*Result, error)
+}
+
+func NewFromConfig(cfg config.JudgeConfig) Judge {
+	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
+	case "gemini":
+		base := strings.TrimRight(cfg.BaseURL, "/")
+		if base == "" || strings.Contains(base, "127.0.0.1:8080") {
+			base = config.GeminiOpenAIBaseURL
+		}
+		model := cfg.Model
+		if model == "" || model == "local-judge" {
+			model = "gemini-3.5-flash-lite"
+		}
+		return &OpenAIJudge{
+			BaseURL: base,
+			Model:   model,
+			APIKey:  cfg.APIKey,
+			Client:  &http.Client{Timeout: 90 * time.Second},
+		}
+	case "openrouter-decisions", "decisions", "systemone", "mammoth", "jev":
+		endpoint := strings.TrimRight(cfg.BaseURL, "/")
+		if endpoint == "" || strings.Contains(endpoint, "127.0.0.1:8080") {
+			endpoint = config.OpenRouterDecisionsBaseURL
+		}
+		model := cfg.Model
+		if model == "" || model == "local-judge" {
+			if strings.ToLower(strings.TrimSpace(cfg.Provider)) == "jev" {
+				model = "typesafe/jev-1.14"
+			} else {
+				model = "baseten/mammoth-1"
+			}
+		}
+		return &DecisionsJudge{
+			EndpointURL: endpoint,
+			Model:       model,
+			APIKey:      cfg.APIKey,
+			Client:      &http.Client{Timeout: 60 * time.Second},
+		}
+	case "heuristic", "mock", "offline":
+		return &HeuristicJudge{Model: "heuristic-v1"}
+	default:
+		return &OpenAIJudge{
+			BaseURL: strings.TrimRight(cfg.BaseURL, "/"),
+			Model:   cfg.Model,
+			APIKey:  cfg.APIKey,
+			Client:  &http.Client{Timeout: 90 * time.Second},
+		}
+	}
+}
+
+// ToStoreJudgments converts a Judge Result into flat store.Judgment rows.
+func ToStoreJudgments(in TurnInput, res *Result) []store.Judgment {
+	now := time.Now().UTC().Format(time.RFC3339)
+	out := make([]store.Judgment, 0, len(Signals))
+	for _, sig := range Signals {
+		p := clamp01(res.Scores[sig.ID])
+		probs := res.Probs[sig.ID]
+		if len(probs) == 0 {
+			probs = map[string]float64{"yes": p, "no": round4(1 - p)}
+		}
+		conf := math.Max(p, 1-p)
+		out = append(out, store.Judgment{
+			SessionID:   in.Turn.SessionID,
+			TurnID:      in.Turn.TurnID,
+			QuestionID:  sig.ID,
+			ScalarValue: round4(p),
+			Confidence:  round4(conf),
+			Probs:       probs,
+			Model:       res.Model,
+			SchemaHash:  res.SchemaHash,
+			JudgedAt:    now,
+		})
+	}
+	return out
+}
+
+// OpenAIJudge calls POST <BaseURL>/chat/completions (compatible with llama-server, Ollama, vLLM, MLX-LM, OpenAI).
+type OpenAIJudge struct {
+	BaseURL string
+	Model   string
+	APIKey  string
+	Client  *http.Client
+}
+
+func (j *OpenAIJudge) ModelID() string {
+	if j.Model == "" {
+		return "local-judge"
+	}
+	return j.Model
+}
+
+func (j *OpenAIJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, error) {
+	sysPrompt := buildSystemPrompt()
+	userPrompt := buildUserPrompt(in)
+
+	payload := map[string]any{
+		"model":       j.ModelID(),
+		"temperature": 0.0,
+		"response_format": map[string]any{
+			"type": "json_object",
+		},
+		"messages": []map[string]string{
+			{"role": "system", "content": sysPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	url := j.BaseURL + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if j.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+j.APIKey)
+	}
+	client := j.Client
+	if client == nil {
+		client = &http.Client{Timeout: 90 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("judge request %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("judge HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("decode judge response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return nil, fmt.Errorf("judge returned empty choices")
+	}
+	scores, err := parseScoresJSON(parsed.Choices[0].Message.Content)
+	if err != nil {
+		return nil, err
+	}
+	return makeResult(j.ModelID(), scores), nil
+}
+
+// DecisionsJudge calls the OpenRouter Decisions / TypeSafe System One API
+// (POST https://openrouter.ai/api/alpha/decisions or /v1/systemone), supporting
+// baseten/mammoth-1, typesafe/jev-1.14, jaredpalmer/kev-4b, and self-hosted Kev.
+type DecisionsJudge struct {
+	EndpointURL string
+	Model       string
+	APIKey      string
+	Client      *http.Client
+}
+
+func (j *DecisionsJudge) ModelID() string {
+	if j.Model == "" {
+		return "baseten/mammoth-1"
+	}
+	return j.Model
+}
+
+func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, error) {
+	questions := make(map[string]map[string]any, len(Signals))
+	for _, s := range Signals {
+		questions[s.ID] = map[string]any{
+			"type":         "noul",
+			"instructions": s.Description,
+		}
+	}
+	bodyText := in.Turn.ProseText
+	if bodyText == "" {
+		bodyText = in.Turn.Text
+	}
+	state := map[string]any{
+		"role":      in.Turn.Role,
+		"seq":       in.Turn.Seq,
+		"repo":      in.Turn.Repo,
+		"turn_text": truncate(bodyText, 2400),
+	}
+	if in.PrevSnippet != "" {
+		state["previous_turn"] = in.PrevSnippet
+	}
+	if len(in.Turn.TouchedFiles) > 0 {
+		state["touched_files"] = in.Turn.TouchedFiles
+	}
+	if in.Turn.LastExitCode != nil {
+		state["last_exit_code"] = *in.Turn.LastExitCode
+	}
+
+	payload := map[string]any{
+		"model":     j.ModelID(),
+		"state":     state,
+		"questions": questions,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	url := j.EndpointURL
+	if url == "" {
+		url = config.OpenRouterDecisionsBaseURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if j.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+j.APIKey)
+	}
+	client := j.Client
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("decisions request %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("decisions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var parsed struct {
+		Answers map[string]struct {
+			Type string  `json:"type"`
+			Noul float64 `json:"noul"`
+		} `json:"answers"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("decode decisions response: %w", err)
+	}
+	scores := make(map[string]float64, len(Signals))
+	for _, s := range Signals {
+		ans, ok := parsed.Answers[s.ID]
+		if !ok || ans.Type != "noul" {
+			return nil, fmt.Errorf("decisions response missing noul answer for %s", s.ID)
+		}
+		scores[s.ID] = clamp01(ans.Noul)
+	}
+	return makeResult(j.ModelID(), scores), nil
+}
+
+// HeuristicJudge is a fast deterministic offline judge for unit tests and zero-server dry runs.
+// shortcut: keyword rules only, swap to OpenAIJudge (llama-server) or JevJudge for calibrated probabilities.
+type HeuristicJudge struct {
+	Model string
+}
+
+func (j *HeuristicJudge) ModelID() string {
+	if j.Model == "" {
+		return "heuristic-v1"
+	}
+	return j.Model
+}
+
+func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, error) {
+	low := strings.ToLower(in.Turn.ProseText)
+	if low == "" {
+		low = strings.ToLower(in.Turn.Text)
+	}
+	scores := map[string]float64{}
+	for _, s := range Signals {
+		scores[s.ID] = 0.05
+	}
+
+	if in.Turn.Role == "user" && in.Turn.Seq <= 2 {
+		scores["sets_direction"] = 0.80
+	}
+	if containsAny(low, "goal", "north star", "what i'm trying to", "constraint", "scope out", "scope in") {
+		scores["sets_direction"] = math.Max(scores["sets_direction"], 0.78)
+	}
+	if containsAny(low, "too complicated", "stop ", "don't ", "do not ", "instead", "over-engineered", "cut ", "wrong", "no, ", "reject", "trim") {
+		scores["redirects_or_overrules"] = 0.82
+	}
+	if containsAny(low, "decided", "lock ", "locked", "let's use", "we will use", "switch to", "going with", "baseline") {
+		scores["commits_decision"] = 0.80
+	}
+	if containsAny(low, "instead of", "replace", "supersede", "drop ", "killed", "no longer", "reversed") {
+		scores["supersedes_prior"] = 0.82
+	}
+	if containsAny(low, "assume", "assumption", "risk", "blind spot", "tradeoff", "catch", "fragile", "caveat", "warning") {
+		scores["flags_assumption_or_risk"] = 0.78
+	}
+	if containsAny(low, "passed", "benchmark", "measured", "screenshot", "test suite", "verified", "ok ") || (in.Turn.LastExitCode != nil && *in.Turn.LastExitCode == 0 && len(in.Turn.Tools) > 0) {
+		scores["verifies_with_evidence"] = 0.76
+	}
+	if containsAny(low, "checkpoint", "implemented", "merged", "shipped", "built ", "done", "handoff", "manifest") {
+		scores["delivers_milestone"] = 0.76
+	}
+	if containsAny(low, "failed", "error", "blocked", "stuck", "retry", "lost ", "mismatch", "broken") || (in.Turn.LastExitCode != nil && *in.Turn.LastExitCode != 0) {
+		scores["signals_friction"] = 0.80
+	}
+	if containsAny(low, "untested", "should work", "probably works", "haven't run") {
+		scores["needs_evidence"] = 0.78
+	}
+	if containsAny(low, "migration", "drop table", "delete test", "force push", "rm -rf", "production", "secret") {
+		scores["is_irreversible"] = 0.85
+	}
+
+	return makeResult(j.ModelID(), scores), nil
+}
+
+// JudgeStore runs the judge over matching unjudged turns, appending to judgments.jsonl and mem.db.
+type RunOptions struct {
+	SessionID   string
+	TurnID      string
+	SinceISO    string
+	Limit       int
+	Force       bool
+	ProseOnly   bool // skip pure tool-call hops that have empty prose and exit_code 0/nil
+	Concurrency int  // parallel judge requests (default 4)
+}
+
+type RunResult struct {
+	Model        string `json:"model"`
+	SchemaHash   string `json:"schema_hash"`
+	TurnsJudged  int    `json:"turns_judged"`
+	TurnsSkipped int    `json:"turns_skipped"`
+}
+
+func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions) (*RunResult, error) {
+	modelID := j.ModelID()
+	schemaHash := SchemaHash()
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = 4
+	}
+
+	q := `SELECT turn_id FROM turns WHERE 1=1`
+	var args []any
+	if opts.TurnID != "" {
+		q += ` AND turn_id = ?`
+		args = append(args, opts.TurnID)
+	}
+	if opts.SessionID != "" {
+		q += ` AND session_id = ?`
+		args = append(args, opts.SessionID)
+	}
+	if opts.SinceISO != "" {
+		q += ` AND ts >= ?`
+		args = append(args, opts.SinceISO)
+	}
+	if opts.ProseOnly {
+		q += ` AND (prose_text != '' OR (last_exit_code IS NOT NULL AND last_exit_code != 0))`
+	}
+	q += ` ORDER BY ts DESC`
+	if opts.Limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, opts.Limit)
+	}
+
+	rows, err := st.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	var turnIDs []string
+	for rows.Next() {
+		var tid string
+		if rows.Scan(&tid) == nil {
+			turnIDs = append(turnIDs, tid)
+		}
+	}
+	_ = rows.Close()
+
+	res := &RunResult{Model: modelID, SchemaHash: schemaHash}
+	var pending []TurnInput
+	for _, tid := range turnIDs {
+		if !opts.Force {
+			var cnt int
+			_ = st.DB.QueryRow(`SELECT COUNT(*) FROM judgments WHERE turn_id = ? AND model = ? AND schema_hash = ?`, tid, modelID, schemaHash).Scan(&cnt)
+			if cnt >= len(Signals) {
+				res.TurnsSkipped++
+				continue
+			}
+		}
+		t, err := st.GetTurn(tid)
+		if err != nil || t == nil {
+			continue
+		}
+		prevSnippet := ""
+		if t.Seq > 1 {
+			win, _ := st.GetTurnsWindow(t.SessionID, t.Seq-1, 0)
+			if len(win) > 0 {
+				prevSnippet = truncate(win[0].ProseText, 240)
+			}
+		}
+		pending = append(pending, TurnInput{Turn: *t, PrevSnippet: prevSnippet})
+	}
+
+	if len(pending) == 0 {
+		return res, nil
+	}
+
+	type jobOut struct {
+		in  TurnInput
+		res *Result
+		err error
+	}
+	jobs := make(chan TurnInput, len(pending))
+	results := make(chan jobOut, len(pending))
+	for _, item := range pending {
+		jobs <- item
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	nWorkers := min(workers, len(pending))
+	for w := 0; w < nWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for in := range jobs {
+				jr, err := j.JudgeTurn(ctx, in)
+				results <- jobOut{in: in, res: jr, err: err}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	for out := range results {
+		if out.err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("judge turn %s: %w", out.in.Turn.TurnID, out.err)
+			}
+			continue
+		}
+		if err := st.AppendJudgments(ToStoreJudgments(out.in, out.res), true); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		res.TurnsJudged++
+	}
+	return res, firstErr
+}
+
+func buildSystemPrompt() string {
+	var b strings.Builder
+	b.WriteString("You are a calibrated turn-level classifier for software engineering agent transcripts.\n")
+	b.WriteString("Return ONLY a JSON object mapping each signal ID below to a calibrated probability in [0.0, 1.0].\n")
+	b.WriteString("Use low probabilities (0.02-0.15) when absent, moderate (0.35-0.65) when ambiguous, and high (0.75-0.98) when clearly present.\n\nSignals:\n")
+	for _, s := range Signals {
+		fmt.Fprintf(&b, "- %s: %s\n", s.ID, s.Description)
+	}
+	return b.String()
+}
+
+func buildUserPrompt(in TurnInput) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "role: %s\nseq: %d\nrepo: %s\n", in.Turn.Role, in.Turn.Seq, in.Turn.Repo)
+	if in.Turn.LastExitCode != nil {
+		fmt.Fprintf(&b, "last_exit_code: %d\n", *in.Turn.LastExitCode)
+	}
+	if len(in.Turn.TouchedFiles) > 0 {
+		fmt.Fprintf(&b, "touched_files: %s\n", strings.Join(in.Turn.TouchedFiles, ", "))
+	}
+	if in.PrevSnippet != "" {
+		fmt.Fprintf(&b, "previous_turn: %s\n", in.PrevSnippet)
+	}
+	body := in.Turn.ProseText
+	if body == "" {
+		body = in.Turn.Text
+	}
+	fmt.Fprintf(&b, "turn_text:\n%s\n", truncate(body, 2000))
+	return b.String()
+}
+
+func parseScoresJSON(content string) (map[string]float64, error) {
+	s := strings.TrimSpace(content)
+	if idx := strings.Index(s, "{"); idx >= 0 {
+		if end := strings.LastIndex(s, "}"); end > idx {
+			s = s[idx : end+1]
+		}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
+		return nil, fmt.Errorf("parse judge JSON %q: %w", truncate(content, 160), err)
+	}
+	scores := make(map[string]float64, len(Signals))
+	for _, sig := range Signals {
+		v, ok := raw[sig.ID]
+		if !ok {
+			scores[sig.ID] = 0.0
+			continue
+		}
+		switch x := v.(type) {
+		case float64:
+			scores[sig.ID] = clamp01(x)
+		case bool:
+			if x {
+				scores[sig.ID] = 0.9
+			} else {
+				scores[sig.ID] = 0.1
+			}
+		case map[string]any:
+			if yp, ok := x["yes"].(float64); ok {
+				scores[sig.ID] = clamp01(yp)
+			}
+		}
+	}
+	return scores, nil
+}
+
+func makeResult(model string, scores map[string]float64) *Result {
+	probs := make(map[string]map[string]float64, len(Signals))
+	clean := make(map[string]float64, len(Signals))
+	for _, sig := range Signals {
+		p := clamp01(scores[sig.ID])
+		clean[sig.ID] = p
+		probs[sig.ID] = map[string]float64{"yes": round4(p), "no": round4(1 - p)}
+	}
+	return &Result{
+		Model:      model,
+		SchemaHash: SchemaHash(),
+		Scores:     clean,
+		Probs:      probs,
+	}
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "…"
+}

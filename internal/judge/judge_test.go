@@ -1,0 +1,96 @@
+package judge
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/bry-guy/mem/internal/store"
+)
+
+func TestOpenAIJudgeAndRunOverStore(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": `{"sets_direction":0.1,"redirects_or_overrules":0.92,"commits_decision":0.85,"supersedes_prior":0.88,"flags_assumption_or_risk":0.1,"verifies_with_evidence":0.05,"delivers_milestone":0.05,"signals_friction":0.1,"needs_evidence":0.05,"is_irreversible":0.02}`,
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	j := &OpenAIJudge{BaseURL: srv.URL + "/v1", Model: "qwen3-4b"}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertSessionAndTurns(store.Session{
+		SessionID: "s1", Harness: "pi", Repo: "mem", StartedAt: "2026-12-10T10:00:00Z", UpdatedAt: "2026-12-10T10:00:00Z",
+	}, []store.Turn{
+		{TurnID: "s1:1", SessionID: "s1", Seq: 1, Role: "user", Timestamp: "2026-12-10T10:00:00Z", Text: "Drop 5-file split, use single mem.db instead", ProseText: "Drop 5-file split, use single mem.db instead", Repo: "mem"},
+	})
+
+	r1, err := RunOverStore(context.Background(), st, j, RunOptions{})
+	if err != nil || r1.TurnsJudged != 1 || r1.TurnsSkipped != 0 {
+		t.Fatalf("RunOverStore 1: %+v err=%v", r1, err)
+	}
+	// Idempotent second run must skip already-judged turn for same (model, schema_hash).
+	r2, err := RunOverStore(context.Background(), st, j, RunOptions{})
+	if err != nil || r2.TurnsJudged != 0 || r2.TurnsSkipped != 1 {
+		t.Fatalf("RunOverStore 2: %+v err=%v", r2, err)
+	}
+
+	js, err := st.GetTurnJudgments("s1:1")
+	if err != nil || len(js) != len(Signals) {
+		t.Fatalf("expected %d judgments, got %d err=%v", len(Signals), len(js), err)
+	}
+}
+
+func TestDecisionsJudgeAdapter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/alpha/decisions" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		var req struct {
+			Model     string                    `json:"model"`
+			State     map[string]any            `json:"state"`
+			Questions map[string]map[string]any `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if req.Model != "baseten/mammoth-1" || len(req.Questions) != len(Signals) {
+			t.Errorf("unexpected request: model=%s qlen=%d", req.Model, len(req.Questions))
+		}
+		answers := make(map[string]any, len(Signals))
+		for _, s := range Signals {
+			val := 0.04
+			if s.ID == "commits_decision" {
+				val = 0.91
+			}
+			answers[s.ID] = map[string]any{"type": "noul", "noul": val}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer srv.Close()
+
+	j := &DecisionsJudge{EndpointURL: srv.URL + "/api/alpha/decisions", Model: "baseten/mammoth-1", APIKey: "k"}
+	res, err := j.JudgeTurn(context.Background(), TurnInput{Turn: store.Turn{TurnID: "t1", Role: "user", ProseText: "Locked SQLite WAL"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scores["commits_decision"] != 0.91 {
+		t.Fatalf("expected 0.91, got %v", res.Scores["commits_decision"])
+	}
+}

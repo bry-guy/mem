@@ -1,0 +1,84 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCLIEndToEndWorkflow(t *testing.T) {
+	memHome := t.TempDir()
+	piDir := t.TempDir()
+	sub := filepath.Join(piDir, "--tmp--")
+	_ = os.MkdirAll(sub, 0o755)
+
+	sessPath := filepath.Join(sub, "s1.jsonl")
+	_ = os.WriteFile(sessPath, []byte(`{"type":"session","version":3,"id":"sess-e2e","timestamp":"2026-12-12T10:00:00Z","cwd":"/tmp"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-12T10:00:01Z","message":{"role":"user","content":"We should split storage into five files"}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-12T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Proposed five files"}]}}
+{"type":"message","id":"u2","parentId":"a1","timestamp":"2026-12-12T10:01:00Z","message":{"role":"user","content":"Stop splitting files: decided to use one single SQLite WAL mem.db instead"}}
+`), 0o644)
+
+	runCmd := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		full := append([]string{"--home", memHome}, args...)
+		if err := run(full, strings.NewReader(""), &out, &errBuf); err != nil {
+			t.Fatalf("mem %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	// Phase 0: ingest + stats export
+	ingOut := runCmd("ingest", "--pi-dir", piDir, "--claude-dir", filepath.Join(piDir, "none"), "--no-git", "--json")
+	if !strings.Contains(ingOut, `"turns_ingested": 3`) {
+		t.Fatalf("unexpected ingest output: %s", ingOut)
+	}
+	basePath := filepath.Join(memHome, "baseline.json")
+	runCmd("stats", "--since", "30d", "--export", basePath)
+	if _, err := os.Stat(basePath); err != nil {
+		t.Fatalf("baseline.json not written: %v", err)
+	}
+
+	// Phase 1: report manifest + brief + show
+	repOut := runCmd("report", "--session", "sess-e2e", "--status", "DONE", "--goal", "Single mem.db", "--assumptions", "Single host", "--json")
+	if !strings.Contains(repOut, `"manifest_id": "sess-e2e:r1"`) {
+		t.Fatalf("unexpected report output: %s", repOut)
+	}
+	briefOut := runCmd("brief", "sess-e2e")
+	if !strings.Contains(briefOut, "DONE (ASSUMPTIONS:1)") {
+		t.Fatalf("brief missing formatted token: %s", briefOut)
+	}
+	showOut := runCmd("show", "sess-e2e:u2", "--window", "1")
+	if !strings.Contains(showOut, "single SQLite WAL") {
+		t.Fatalf("show missing turn text: %s", showOut)
+	}
+
+	// Phase 2: judge (heuristic offline)
+	jOut := runCmd("judge", "--provider", "heuristic", "--json")
+	if !strings.Contains(jOut, `"turns_judged": 3`) {
+		t.Fatalf("unexpected judge output: %s", jOut)
+	}
+
+	// Phase 3: embed (local-hash offline) + search + radar
+	eOut := runCmd("embed", "--provider", "local-hash", "--json")
+	if !strings.Contains(eOut, `"indexed": 3`) {
+		t.Fatalf("unexpected embed output: %s", eOut)
+	}
+	sOut := runCmd("search", "--json", "SQLite WAL files")
+	var hits []map[string]any
+	if err := json.Unmarshal([]byte(sOut), &hits); err != nil || len(hits) == 0 {
+		t.Fatalf("search json failed: %v out=%s", err, sOut)
+	}
+	if hits[0]["turn_id"] != "sess-e2e:u2" {
+		t.Fatalf("expected superseding decision sess-e2e:u2 ranked #1, got %v", hits[0]["turn_id"])
+	}
+
+	radarEmpty := runCmd("radar", "--threshold", "0.05", "quantum banana astrophysics")
+	if strings.TrimSpace(radarEmpty) != "" {
+		t.Fatalf("expected radar abstention, got %q", radarEmpty)
+	}
+}

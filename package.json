@@ -1,0 +1,16 @@
+{
+  "name": "@bry-guy/mem",
+  "version": "0.1.0",
+  "description": "Human-on-the-loop Ledger, Manifest briefing, judgment triage, and hybrid memory for coding agents",
+  "type": "module",
+  "keywords": ["pi-package", "pi", "memory", "herdr"],
+  "license": "MIT",
+  "files": ["extensions", "herdr-plugin.toml", "README.md"],
+  "pi": {
+    "extensions": ["./extensions/mem.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*"
+  }
+}

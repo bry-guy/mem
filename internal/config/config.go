@@ -1,0 +1,222 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+)
+
+// Config holds runtime settings loaded from config.json and environment variables.
+type Config struct {
+	HomeDir   string         `json:"home_dir,omitempty"`
+	PiDir     string         `json:"pi_dir,omitempty"`
+	ClaudeDir string         `json:"claude_dir,omitempty"`
+	Judge     JudgeConfig    `json:"judge"`
+	Embedder  EmbedderConfig `json:"embedder"`
+	Radar     RadarConfig    `json:"radar"`
+}
+
+const (
+	GeminiOpenAIBaseURL        = "https://generativelanguage.googleapis.com/v1beta/openai"
+	OpenRouterDecisionsBaseURL = "https://openrouter.ai/api/alpha/decisions"
+)
+
+type JudgeConfig struct {
+	Provider   string `json:"provider"`    // "openai" (llama.cpp/ollama/vLLM/OpenAI), "gemini", "jev", "heuristic"
+	BaseURL    string `json:"base_url"`    // default: http://127.0.0.1:8080/v1 (llama-server)
+	Model      string `json:"model"`       // e.g. "gemini-2.5-flash" or "qwen3-4b"
+	APIKey     string `json:"api_key,omitempty"`
+	TeacherURL string `json:"teacher_url,omitempty"`
+	TeacherMod string `json:"teacher_model,omitempty"`
+	TeacherKey string `json:"teacher_api_key,omitempty"`
+}
+
+type EmbedderConfig struct {
+	Provider string `json:"provider"` // "openai" (llama-server/ollama/OpenAI), "gemini", "local-hash"
+	BaseURL  string `json:"base_url"` // default: http://127.0.0.1:8081/v1
+	Model    string `json:"model"`    // e.g. "gemini-embedding-001", "gemini-embedding-2", "nomic-embed-text"
+	APIKey   string `json:"api_key,omitempty"`
+}
+
+type RadarConfig struct {
+	Enabled   bool    `json:"enabled"`
+	Threshold float64 `json:"threshold"`
+	Limit     int     `json:"limit"`
+}
+
+func DefaultHome() string {
+	if v := os.Getenv("MEM_HOME"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".mem"
+	}
+	return filepath.Join(home, ".local", "share", "mem")
+}
+
+func Load(homeOverride string) (*Config, error) {
+	home := homeOverride
+	if home == "" {
+		home = DefaultHome()
+	}
+	userHome, _ := os.UserHomeDir()
+
+	cfg := &Config{
+		HomeDir:   home,
+		PiDir:     filepath.Join(userHome, ".pi", "agent", "sessions"),
+		ClaudeDir: filepath.Join(userHome, ".claude", "projects"),
+		Judge: JudgeConfig{
+			Provider: "openai",
+			BaseURL:  "http://127.0.0.1:8080/v1",
+			Model:    "local-judge",
+		},
+		Embedder: EmbedderConfig{
+			Provider: "openai",
+			BaseURL:  "http://127.0.0.1:8081/v1",
+			Model:    "nomic-embed-text",
+		},
+		Radar: RadarConfig{
+			Enabled:   false,
+			Threshold: 0.015,
+			Limit:     5,
+		},
+	}
+
+	cfgPath := filepath.Join(home, "config.json")
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		if err := json.Unmarshal(data, cfg); err != nil {
+			return nil, err
+		}
+		cfg.HomeDir = home
+	}
+
+	applyEnv(cfg)
+	return cfg, nil
+}
+
+func applyEnv(cfg *Config) {
+	if v := os.Getenv("MEM_PI_DIR"); v != "" {
+		cfg.PiDir = v
+	}
+	if v := os.Getenv("MEM_CLAUDE_DIR"); v != "" {
+		cfg.ClaudeDir = v
+	}
+	if v := os.Getenv("MEM_JUDGE_PROVIDER"); v != "" {
+		cfg.Judge.Provider = v
+	}
+	if v := os.Getenv("MEM_JUDGE_URL"); v != "" {
+		cfg.Judge.BaseURL = v
+	}
+	if v := os.Getenv("MEM_JUDGE_MODEL"); v != "" {
+		cfg.Judge.Model = v
+	}
+	if v := os.Getenv("MEM_JUDGE_API_KEY"); v != "" {
+		cfg.Judge.APIKey = v
+	} else {
+		switch cfg.Judge.Provider {
+		case "jev":
+			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" {
+				cfg.Judge.APIKey = k
+			} else if k := os.Getenv("JEV_API_KEY"); k != "" {
+				cfg.Judge.APIKey = k
+			}
+		case "openrouter-decisions", "decisions", "systemone", "mammoth":
+			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" {
+				cfg.Judge.APIKey = k
+			}
+		case "gemini":
+			if k := os.Getenv("GEMINI_API_KEY"); k != "" {
+				cfg.Judge.APIKey = k
+			}
+		}
+	}
+	switch cfg.Judge.Provider {
+	case "gemini":
+		if os.Getenv("MEM_JUDGE_URL") == "" && cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" {
+			cfg.Judge.BaseURL = GeminiOpenAIBaseURL
+		}
+		if os.Getenv("MEM_JUDGE_MODEL") == "" && cfg.Judge.Model == "local-judge" {
+			cfg.Judge.Model = "gemini-3.5-flash-lite"
+		}
+	case "openrouter-decisions", "decisions", "systemone", "mammoth":
+		if os.Getenv("MEM_JUDGE_URL") == "" && cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" {
+			cfg.Judge.BaseURL = OpenRouterDecisionsBaseURL
+		}
+		if os.Getenv("MEM_JUDGE_MODEL") == "" && cfg.Judge.Model == "local-judge" {
+			cfg.Judge.Model = "baseten/mammoth-1"
+		}
+	case "jev":
+		if os.Getenv("MEM_JUDGE_URL") == "" && cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" {
+			cfg.Judge.BaseURL = OpenRouterDecisionsBaseURL
+		}
+		if os.Getenv("MEM_JUDGE_MODEL") == "" && cfg.Judge.Model == "local-judge" {
+			cfg.Judge.Model = "typesafe/jev-1.14"
+		}
+	}
+	if v := os.Getenv("MEM_TEACHER_URL"); v != "" {
+		cfg.Judge.TeacherURL = v
+	}
+	if v := os.Getenv("MEM_TEACHER_MODEL"); v != "" {
+		cfg.Judge.TeacherMod = v
+	}
+	if v := os.Getenv("MEM_TEACHER_API_KEY"); v != "" {
+		cfg.Judge.TeacherKey = v
+	}
+	if os.Getenv("MEM_TEACHER_PROVIDER") == "gemini" || (cfg.Judge.TeacherURL == "" && cfg.Judge.Provider == "gemini" && os.Getenv("GEMINI_API_KEY") != "") {
+		if cfg.Judge.TeacherURL == "" {
+			cfg.Judge.TeacherURL = GeminiOpenAIBaseURL
+		}
+		if cfg.Judge.TeacherMod == "" {
+			cfg.Judge.TeacherMod = "gemini-4-carbon"
+		}
+		if cfg.Judge.TeacherKey == "" {
+			cfg.Judge.TeacherKey = os.Getenv("GEMINI_API_KEY")
+		}
+	}
+	if v := os.Getenv("MEM_EMBED_PROVIDER"); v != "" {
+		cfg.Embedder.Provider = v
+	}
+	if v := os.Getenv("MEM_EMBED_URL"); v != "" {
+		cfg.Embedder.BaseURL = v
+	}
+	if v := os.Getenv("MEM_EMBED_MODEL"); v != "" {
+		cfg.Embedder.Model = v
+	}
+	if v := os.Getenv("MEM_EMBED_API_KEY"); v != "" {
+		cfg.Embedder.APIKey = v
+	} else if cfg.Embedder.Provider == "gemini" && cfg.Embedder.APIKey == "" {
+		if k := os.Getenv("GEMINI_API_KEY"); k != "" {
+			cfg.Embedder.APIKey = k
+		}
+	}
+	if cfg.Embedder.Provider == "gemini" {
+		if os.Getenv("MEM_EMBED_URL") == "" && cfg.Embedder.BaseURL == "http://127.0.0.1:8081/v1" {
+			cfg.Embedder.BaseURL = GeminiOpenAIBaseURL
+		}
+		if os.Getenv("MEM_EMBED_MODEL") == "" && cfg.Embedder.Model == "nomic-embed-text" {
+			cfg.Embedder.Model = "gemini-embedding-001"
+		}
+	}
+	if v := os.Getenv("MEM_RADAR"); v == "1" || v == "true" {
+		cfg.Radar.Enabled = true
+	}
+	if v := os.Getenv("MEM_RADAR_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			cfg.Radar.Threshold = f
+		}
+	}
+	if v := os.Getenv("MEM_RADAR_LIMIT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Radar.Limit = n
+		}
+	}
+}
+
+func (c *Config) DBPath() string             { return filepath.Join(c.HomeDir, "mem.db") }
+func (c *Config) JudgmentsLogPath() string   { return filepath.Join(c.HomeDir, "judgments.jsonl") }
+func (c *Config) ManifestsLogPath() string   { return filepath.Join(c.HomeDir, "manifests.jsonl") }
+func (c *Config) EvalDir() string            { return filepath.Join(c.HomeDir, "eval") }
+func (c *Config) GoldenTurnsPath() string    { return filepath.Join(c.EvalDir(), "golden_turns.jsonl") }
+func (c *Config) GoldenQueriesPath() string  { return filepath.Join(c.EvalDir(), "golden_queries.jsonl") }

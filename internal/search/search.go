@@ -1,0 +1,351 @@
+package search
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/bry-guy/mem/internal/embed"
+	"github.com/bry-guy/mem/internal/prose"
+	"github.com/bry-guy/mem/internal/store"
+)
+
+type Mode string
+
+const (
+	ModeFTS    Mode = "fts"
+	ModeHybrid Mode = "fts+vec"
+	ModeFull   Mode = "fts+vec+judge"
+)
+
+type Options struct {
+	Query      string
+	Repo       string
+	File       string
+	Mode       Mode
+	Limit      int
+	MinScore   float64 // abstention threshold (used by auto-radar / eval)
+	Embedder   embed.Embedder
+	JudgeModel string // optional: isolate judgments to one model for fair A/B eval comparisons
+}
+
+type Hit struct {
+	TurnID       string   `json:"turn_id"`
+	SessionID    string   `json:"session_id"`
+	Seq          int      `json:"seq"`
+	Role         string   `json:"role"`
+	Repo         string   `json:"repo"`
+	Branch       string   `json:"branch"`
+	Timestamp    string   `json:"ts"`
+	Score        float64  `json:"score"`
+	FTSRank      int      `json:"fts_rank,omitempty"`
+	VecRank      int      `json:"vec_rank,omitempty"`
+	FileMatch    bool     `json:"file_match,omitempty"`
+	Superseded   bool     `json:"superseded,omitempty"`
+	SupersededBy string   `json:"superseded_by,omitempty"`
+	Signals      []string `json:"signals,omitempty"`
+	Snippet      string   `json:"snippet"`
+}
+
+const rrfK = 60.0
+
+// Run executes FTS5, FTS5+vec RRF, or FTS5+vec+judgment-weighted+supersession search.
+func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
+	if opts.Limit <= 0 {
+		opts.Limit = 10
+	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = ModeFull
+	}
+	poolLimit := opts.Limit * 4
+	if poolLimit < 30 {
+		poolLimit = 30
+	}
+
+	ftsRanks := make(map[string]int)
+	vecRanks := make(map[string]int)
+	fileMatches := make(map[string]bool)
+
+	// 1. FTS5 BM25 search
+	ftsExpr := buildFTSQuery(opts.Query)
+	if ftsExpr != "" {
+		q := `SELECT turn_id FROM turns_fts WHERE turns_fts MATCH ?`
+		args := []any{ftsExpr}
+		if opts.Repo != "" {
+			q += ` AND repo = ?`
+			args = append(args, opts.Repo)
+		}
+		q += ` ORDER BY bm25(turns_fts) ASC LIMIT ?`
+		args = append(args, poolLimit)
+
+		rows, err := st.DB.Query(q, args...)
+		if err == nil {
+			rank := 0
+			for rows.Next() {
+				var tid string
+				if rows.Scan(&tid) == nil {
+					rank++
+					ftsRanks[tid] = rank
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	// 2. Exact / substring file-path overlap
+	if opts.File != "" {
+		q := `SELECT turn_id FROM turns WHERE touched_files_json LIKE ?`
+		args := []any{"%" + opts.File + "%"}
+		if opts.Repo != "" {
+			q += ` AND repo = ?`
+			args = append(args, opts.Repo)
+		}
+		q += ` ORDER BY ts DESC LIMIT ?`
+		args = append(args, poolLimit)
+		rows, err := st.DB.Query(q, args...)
+		if err == nil {
+			for rows.Next() {
+				var tid string
+				if rows.Scan(&tid) == nil {
+					fileMatches[tid] = true
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	// 3. Prose-only vector KNN via sqlite-vec (when mode includes vec & turns_vec exists)
+	if (mode == ModeHybrid || mode == ModeFull) && opts.Embedder != nil && st.HasVecTable() && strings.TrimSpace(opts.Query) != "" {
+		qProse := prose.Strip(opts.Query)
+		if qProse != "" {
+			vecs, err := opts.Embedder.Embed(ctx, []string{qProse})
+			if err == nil && len(vecs) == 1 && len(vecs[0]) > 0 {
+				qBlob := store.PackFloat32s(vecs[0])
+				rows, err := st.DB.Query(`
+					SELECT t.turn_id, t.repo, v.distance
+					FROM turns_vec v
+					JOIN turns t ON t.rowid = v.turn_rowid
+					WHERE v.embedding MATCH ? AND k = ?
+					ORDER BY v.distance ASC
+				`, qBlob, poolLimit)
+				if err == nil {
+					rank := 0
+					for rows.Next() {
+						var tid, repo string
+						var dist float64
+						if rows.Scan(&tid, &repo, &dist) == nil {
+							if opts.Repo != "" && repo != opts.Repo {
+								continue
+							}
+							// Cosine/L2 distance cutoff prevents unrelated vectors from leaking into abstention queries.
+							if dist > 1.35 {
+								continue
+							}
+							rank++
+							vecRanks[tid] = rank
+						}
+					}
+					_ = rows.Close()
+				}
+			}
+		}
+	}
+
+	// Collect all candidate turn IDs.
+	candSet := make(map[string]bool)
+	for tid := range ftsRanks {
+		candSet[tid] = true
+	}
+	for tid := range vecRanks {
+		candSet[tid] = true
+	}
+	for tid := range fileMatches {
+		candSet[tid] = true
+	}
+	if len(candSet) == 0 {
+		return nil, nil
+	}
+
+	// Hydrate candidate turns and compute base RRF scores.
+	type candidate struct {
+		turn       *store.Turn
+		hit        Hit
+		judgments  map[string]float64
+	}
+	var cands []*candidate
+	bySession := make(map[string][]*candidate)
+
+	for tid := range candSet {
+		t, err := st.GetTurn(tid)
+		if err != nil || t == nil {
+			continue
+		}
+		score := 0.0
+		if r, ok := ftsRanks[tid]; ok {
+			score += 1.0 / (rrfK + float64(r))
+		}
+		if r, ok := vecRanks[tid]; ok {
+			score += 1.0 / (rrfK + float64(r))
+		}
+		if fileMatches[tid] {
+			score += 1.0 / (rrfK + 5.0)
+		}
+		c := &candidate{
+			turn: t,
+			hit: Hit{
+				TurnID:    t.TurnID,
+				SessionID: t.SessionID,
+				Seq:       t.Seq,
+				Role:      t.Role,
+				Repo:      t.Repo,
+				Branch:    t.Branch,
+				Timestamp: t.Timestamp,
+				Score:     score,
+				FTSRank:   ftsRanks[tid],
+				VecRank:   vecRanks[tid],
+				FileMatch: fileMatches[tid],
+				Snippet:   makeSnippet(t, 160),
+			},
+			judgments: make(map[string]float64),
+		}
+		cands = append(cands, c)
+		bySession[t.SessionID] = append(bySession[t.SessionID], c)
+	}
+
+	// 4. Judgment weighting + supersession decay (ModeFull only)
+	if mode == ModeFull {
+		for _, c := range cands {
+			js, err := st.GetTurnJudgmentsByModel(c.turn.TurnID, opts.JudgeModel)
+			if err != nil {
+				continue
+			}
+			for _, j := range js {
+				if j.ScalarValue > c.judgments[j.QuestionID] {
+					c.judgments[j.QuestionID] = j.ScalarValue
+				}
+				if j.ScalarValue >= 0.65 {
+					c.hit.Signals = append(c.hit.Signals, fmt.Sprintf("%s=%.2f", j.QuestionID, j.ScalarValue))
+				}
+			}
+
+			mult := 1.0
+			mult += 0.35 * c.judgments["commits_decision"]
+			mult += 0.30 * c.judgments["redirects_or_overrules"]
+			mult += 0.25 * c.judgments["sets_direction"]
+			mult += 0.20 * c.judgments["supersedes_prior"]
+			mult += 0.15 * c.judgments["flags_assumption_or_risk"]
+			c.hit.Score *= mult
+		}
+
+		// Supersession suppression: if a session contains a later turn with supersedes_prior >= 0.65,
+		// any earlier candidate in that session is marked superseded and penalized so current decisions outrank stale ones.
+		for sessID, list := range bySession {
+			var latestSupersedeSeq int
+			var latestSupersedeID string
+
+			supQuery := `
+				SELECT t.turn_id, t.seq
+				FROM turns t
+				JOIN judgments j ON j.turn_id = t.turn_id
+				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior' AND j.scalar_value >= 0.65`
+			supArgs := []any{sessID}
+			if opts.JudgeModel != "" {
+				supQuery += ` AND j.model = ?`
+				supArgs = append(supArgs, opts.JudgeModel)
+			}
+			supQuery += ` ORDER BY t.seq DESC LIMIT 1`
+
+			rows, err := st.DB.Query(supQuery, supArgs...)
+			if err == nil {
+				if rows.Next() {
+					_ = rows.Scan(&latestSupersedeID, &latestSupersedeSeq)
+				}
+				_ = rows.Close()
+			}
+			if latestSupersedeID == "" {
+				continue
+			}
+			for _, c := range list {
+				if c.turn.Seq < latestSupersedeSeq {
+					c.hit.Superseded = true
+					c.hit.SupersededBy = latestSupersedeID
+					c.hit.Score *= 0.40
+				}
+			}
+		}
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].hit.Score != cands[j].hit.Score {
+			return cands[i].hit.Score > cands[j].hit.Score
+		}
+		return cands[i].hit.Timestamp > cands[j].hit.Timestamp
+	})
+
+	var out []Hit
+	for _, c := range cands {
+		if opts.MinScore > 0 && c.hit.Score < opts.MinScore {
+			continue
+		}
+		out = append(out, c.hit)
+		if len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// buildFTSQuery turns a free-form user query into a safe FTS5 OR query over alphanumeric tokens.
+func buildFTSQuery(raw string) string {
+	fields := strings.Fields(raw)
+	var terms []string
+	seen := make(map[string]bool)
+	stop := map[string]bool{
+		"the": true, "and": true, "for": true, "with": true, "that": true,
+		"this": true, "from": true, "what": true, "why": true, "how": true,
+		"are": true, "was": true, "were": true, "have": true, "has": true,
+	}
+	for _, f := range fields {
+		clean := strings.Trim(f, `"'()[]{}.,!?;:*+-~^`)
+		clean = strings.ReplaceAll(clean, `"`, "")
+		if len(clean) < 2 {
+			continue
+		}
+		low := strings.ToLower(clean)
+		if stop[low] || seen[low] {
+			continue
+		}
+		seen[low] = true
+		terms = append(terms, `"`+clean+`"`)
+	}
+	return strings.Join(terms, " OR ")
+}
+
+func makeSnippet(t *store.Turn, maxLen int) string {
+	s := strings.TrimSpace(t.ProseText)
+	if s == "" {
+		s = strings.TrimSpace(t.Text)
+	}
+	if s == "" && (len(t.Tools) > 0 || len(t.TouchedFiles) > 0) {
+		var parts []string
+		for _, tl := range t.Tools {
+			if tl.Path != "" {
+				parts = append(parts, fmt.Sprintf("%s(%s)", tl.Name, tl.Path))
+			} else {
+				parts = append(parts, tl.Name)
+			}
+		}
+		if len(parts) > 0 {
+			s = "[tools: " + strings.Join(parts, ", ") + "]"
+		} else {
+			s = "[files: " + strings.Join(t.TouchedFiles, ", ") + "]"
+		}
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > maxLen {
+		return s[:maxLen-1] + "…"
+	}
+	return s
+}
