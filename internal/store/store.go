@@ -1053,10 +1053,17 @@ func (s *Store) GetSessionTurns(sessionID string) ([]Turn, error) {
 }
 
 func (s *Store) GetTurnJudgments(turnID string) ([]Judgment, error) {
-	return s.GetTurnJudgmentsByModel(turnID, "")
+	return s.GetTurnJudgmentsFiltered(turnID, "", "", "")
 }
 
 func (s *Store) GetTurnJudgmentsByModel(turnID, model string) ([]Judgment, error) {
+	return s.GetTurnJudgmentsFiltered(turnID, model, "", "")
+}
+
+// GetTurnJudgmentsFiltered loads judgments for a turn and isolates to one schema version so v1/v2 scores never mix.
+// If schemaSelector is non-empty (e.g. "2.0.0", "1.0.0", "legacy", or an exact schema_hash), only matching rows are kept.
+// If schemaSelector is empty ("auto"), preferredSchema wins when present on this turn; otherwise the most recently judged schema wins.
+func (s *Store) GetTurnJudgmentsFiltered(turnID, model, schemaSelector, preferredSchema string) ([]Judgment, error) {
 	q := `SELECT turn_id, session_id, question_id, scalar_value, confidence, probs_json, model, schema_hash, judged_at FROM judgments WHERE turn_id = ?`
 	args := []any{turnID}
 	if model != "" {
@@ -1069,7 +1076,80 @@ func (s *Store) GetTurnJudgmentsByModel(turnID, model string) ([]Judgment, error
 		return nil, err
 	}
 	defer rows.Close()
-	return scanJudgments(rows)
+	all, err := scanJudgments(rows)
+	if err != nil {
+		return nil, err
+	}
+	return FilterJudgmentsBySchema(all, schemaSelector, preferredSchema), nil
+}
+
+// MatchesSchema checks whether a stored schema_hash matches a user-supplied selector:
+// exact match, semver prefix ("2.0.0" matches "2.0.0:9c4e1a2b", "2" matches "2.*"),
+// or "1.0.0"/"1"/"legacy" matching pre-semver hex hashes (no ":" separator).
+func MatchesSchema(storedHash, selector string) bool {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return true
+	}
+	if storedHash == sel {
+		return true
+	}
+	if strings.HasPrefix(storedHash, sel+":") || strings.HasPrefix(storedHash, sel+".") {
+		return true
+	}
+	if (sel == "1.0.0" || sel == "1" || sel == "legacy") && !strings.Contains(storedHash, ":") {
+		return true
+	}
+	return false
+}
+
+// FilterJudgmentsBySchema isolates a single turn's judgments to one schema_hash so different schema versions never mix.
+func FilterJudgmentsBySchema(judgments []Judgment, selector, preferredSchema string) []Judgment {
+	if len(judgments) == 0 {
+		return judgments
+	}
+	sel := strings.TrimSpace(selector)
+	candidates := judgments
+	if sel != "" {
+		var matched []Judgment
+		for _, j := range judgments {
+			if MatchesSchema(j.SchemaHash, sel) {
+				matched = append(matched, j)
+			}
+		}
+		if len(matched) == 0 {
+			return nil
+		}
+		candidates = matched
+	}
+
+	// Pick one winning schema_hash among candidates: prefer preferredSchema when selector is empty, else newest JudgedAt.
+	chosen := ""
+	if sel == "" && preferredSchema != "" {
+		for _, j := range candidates {
+			if j.SchemaHash == preferredSchema {
+				chosen = preferredSchema
+				break
+			}
+		}
+	}
+	if chosen == "" {
+		latestAt := ""
+		for _, j := range candidates {
+			if chosen == "" || j.JudgedAt > latestAt || (j.JudgedAt == latestAt && j.SchemaHash > chosen) {
+				chosen = j.SchemaHash
+				latestAt = j.JudgedAt
+			}
+		}
+	}
+
+	var out []Judgment
+	for _, j := range candidates {
+		if j.SchemaHash == chosen {
+			out = append(out, j)
+		}
+	}
+	return out
 }
 
 type EvalRunRecord struct {
@@ -1118,6 +1198,10 @@ func (s *Store) ListEvalRuns(limit int) ([]EvalRunRecord, error) {
 }
 
 func (s *Store) GetSessionJudgments(sessionID string) (map[string][]Judgment, error) {
+	return s.GetSessionJudgmentsFiltered(sessionID, "", "")
+}
+
+func (s *Store) GetSessionJudgmentsFiltered(sessionID, schemaSelector, preferredSchema string) (map[string][]Judgment, error) {
 	rows, err := s.DB.Query(`
 		SELECT j.turn_id, j.session_id, j.question_id, j.scalar_value, j.confidence, j.probs_json, j.model, j.schema_hash, j.judged_at
 		FROM judgments j
@@ -1133,9 +1217,15 @@ func (s *Store) GetSessionJudgments(sessionID string) (map[string][]Judgment, er
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string][]Judgment)
+	raw := make(map[string][]Judgment)
 	for _, j := range list {
-		out[j.TurnID] = append(out[j.TurnID], j)
+		raw[j.TurnID] = append(raw[j.TurnID], j)
+	}
+	out := make(map[string][]Judgment, len(raw))
+	for tid, js := range raw {
+		if filtered := FilterJudgmentsBySchema(js, schemaSelector, preferredSchema); len(filtered) > 0 {
+			out[tid] = filtered
+		}
 	}
 	return out, nil
 }

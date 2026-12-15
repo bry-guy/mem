@@ -27,6 +27,8 @@ type Options struct {
 	Repo            string
 	GoldenTurnsPath string
 	Embedder        embed.Embedder
+	Schema          string                  // optional judgment schema pin (e.g. "2.0.0", "1.0.0", or exact schema_hash)
+	PreferredSchema string                  // optional active schema_hash preferred in auto mode
 	ThresholdFor    func(string) float64    // optional per-question threshold lookup (defaults to config.DefaultJudgeThreshold)
 	SnapshotFn      func() []herdr.PaneInfo // optional test override; defaults to herdr.SnapshotPanes
 }
@@ -372,7 +374,7 @@ func (m *model) loadSelectedSession() {
 
 	m.currentManifest, _ = m.st.LatestManifest(sel.SessionID)
 	rawTurns, _ := m.st.GetSessionTurns(sel.SessionID)
-	jMap, _ := m.st.GetSessionJudgments(sel.SessionID)
+	jMap, _ := m.st.GetSessionJudgmentsFiltered(sel.SessionID, m.opts.Schema, m.opts.PreferredSchema)
 
 	for _, t := range rawTurns {
 		row := buildTurnRow(t, jMap[t.TurnID], m.thresholdFor)
@@ -736,12 +738,14 @@ func (m *model) runSearch() {
 	defer cancel()
 
 	hits, err := search.Run(ctx, m.st, search.Options{
-		Query:        q,
-		Repo:         m.opts.Repo,
-		Mode:         search.ModeFull,
-		Limit:        30,
-		Embedder:     m.opts.Embedder,
-		ThresholdFor: m.thresholdFor,
+		Query:           q,
+		Repo:            m.opts.Repo,
+		Mode:            search.ModeFull,
+		Limit:           30,
+		Embedder:        m.opts.Embedder,
+		JudgeSchema:     m.opts.Schema,
+		PreferredSchema: m.opts.PreferredSchema,
+		ThresholdFor:    m.thresholdFor,
 	})
 	if err != nil {
 		m.statusMsg = fmt.Sprintf("Search error: %v", err)

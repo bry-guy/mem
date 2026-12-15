@@ -12,11 +12,11 @@ import (
 )
 
 type Brief struct {
-	Session        *store.Session       `json:"session,omitempty"`
-	Manifest       *store.Manifest      `json:"manifest,omitempty"`
-	KeyTurns       []TurnCoordinate     `json:"key_turns"`
-	OpenRisks      []TurnCoordinate     `json:"open_risks,omitempty"`
-	RecentSessions []SessionBriefRow    `json:"recent_sessions,omitempty"`
+	Session        *store.Session    `json:"session,omitempty"`
+	Manifest       *store.Manifest   `json:"manifest,omitempty"`
+	KeyTurns       []TurnCoordinate  `json:"key_turns"`
+	OpenRisks      []TurnCoordinate  `json:"open_risks,omitempty"`
+	RecentSessions []SessionBriefRow `json:"recent_sessions,omitempty"`
 }
 
 type TurnCoordinate struct {
@@ -154,7 +154,29 @@ func BuildBrief(st *store.Store, sessionID, repo string, limit int) (*Brief, err
 }
 
 // BuildBriefWithThreshold builds a briefing using an optional per-question probability threshold function.
+type BriefOptions struct {
+	SessionID       string
+	Repo            string
+	Limit           int
+	Schema          string // optional judgment schema pin (e.g. "2.0.0", "1.0.0", or exact schema_hash)
+	PreferredSchema string // optional active schema_hash preferred in auto mode
+	ThresholdFor    func(string) float64
+}
+
 func BuildBriefWithThreshold(st *store.Store, sessionID, repo string, limit int, thresholdFor func(string) float64) (*Brief, error) {
+	return BuildBriefWithOptions(st, BriefOptions{
+		SessionID:    sessionID,
+		Repo:         repo,
+		Limit:        limit,
+		ThresholdFor: thresholdFor,
+	})
+}
+
+func BuildBriefWithOptions(st *store.Store, opts BriefOptions) (*Brief, error) {
+	sessionID := opts.SessionID
+	repo := opts.Repo
+	limit := opts.Limit
+	thresholdFor := opts.ThresholdFor
 	if thresholdFor == nil {
 		thresholdFor = func(string) float64 { return config.DefaultJudgeThreshold }
 	}
@@ -196,7 +218,7 @@ func BuildBriefWithThreshold(st *store.Store, sessionID, repo string, limit int,
 	if err != nil {
 		return nil, err
 	}
-	jMap, err := st.GetSessionJudgments(sessionID)
+	jMap, err := st.GetSessionJudgmentsFiltered(sessionID, opts.Schema, opts.PreferredSchema)
 	if err != nil {
 		return nil, err
 	}

@@ -43,13 +43,16 @@ var Signals = []SignalDef{
 	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action (data/schema migration, destructive delete, external publish, infra/secrets)."},
 }
 
-const promptVersion = "checkpoint-v5-signals-v2"
+const (
+	SchemaSemver  = "2.0.0"
+	promptVersion = "checkpoint-v5-signals-v2"
+)
 
-// SchemaHash uniquely identifies the current signal schema + prompt version.
+// SchemaHash uniquely identifies the current signal schema + prompt version as "<semver>:<hash8>".
 func SchemaHash() string {
 	b, _ := json.Marshal(Signals)
 	sum := sha256.Sum256(append([]byte(promptVersion+":"), b...))
-	return hex.EncodeToString(sum[:8])
+	return SchemaSemver + ":" + hex.EncodeToString(sum[:4])
 }
 
 type TurnInput struct {

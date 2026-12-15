@@ -25,10 +25,11 @@ const (
 )
 
 type JudgeConfig struct {
-	Provider   string             `json:"provider"`    // "openai" (llama.cpp/ollama/vLLM/OpenAI), "gemini", "jev", "heuristic"
-	BaseURL    string             `json:"base_url"`    // default: http://127.0.0.1:8080/v1 (llama-server)
-	Model      string             `json:"model"`       // e.g. "gemini-2.5-flash" or "qwen3-4b"
+	Provider   string             `json:"provider"` // "openai" (llama.cpp/ollama/vLLM/OpenAI), "gemini", "jev", "heuristic"
+	BaseURL    string             `json:"base_url"` // default: http://127.0.0.1:8080/v1 (llama-server)
+	Model      string             `json:"model"`    // e.g. "gemini-2.5-flash" or "qwen3-4b"
 	APIKey     string             `json:"api_key,omitempty"`
+	Schema     string             `json:"schema,omitempty"`     // optional judgment schema pin (e.g. "2.0.0", "1.0.0", or exact schema_hash); empty = auto (prefer active, fallback latest)
 	Threshold  float64            `json:"threshold,omitempty"`  // global read-time cutoff (default 0.65)
 	Thresholds map[string]float64 `json:"thresholds,omitempty"` // optional per-question overrides
 	TeacherURL string             `json:"teacher_url,omitempty"`
@@ -136,6 +137,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("MEM_JUDGE_MODEL"); v != "" {
 		cfg.Judge.Model = v
+	}
+	if v := os.Getenv("MEM_JUDGE_SCHEMA"); v != "" {
+		cfg.Judge.Schema = v
 	}
 	if v := os.Getenv("MEM_JUDGE_THRESHOLD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
@@ -245,9 +249,11 @@ func applyEnv(cfg *Config) {
 	}
 }
 
-func (c *Config) DBPath() string             { return filepath.Join(c.HomeDir, "mem.db") }
-func (c *Config) JudgmentsLogPath() string   { return filepath.Join(c.HomeDir, "judgments.jsonl") }
-func (c *Config) ManifestsLogPath() string   { return filepath.Join(c.HomeDir, "manifests.jsonl") }
-func (c *Config) EvalDir() string            { return filepath.Join(c.HomeDir, "eval") }
-func (c *Config) GoldenTurnsPath() string    { return filepath.Join(c.EvalDir(), "golden_turns.jsonl") }
-func (c *Config) GoldenQueriesPath() string  { return filepath.Join(c.EvalDir(), "golden_queries.jsonl") }
+func (c *Config) DBPath() string           { return filepath.Join(c.HomeDir, "mem.db") }
+func (c *Config) JudgmentsLogPath() string { return filepath.Join(c.HomeDir, "judgments.jsonl") }
+func (c *Config) ManifestsLogPath() string { return filepath.Join(c.HomeDir, "manifests.jsonl") }
+func (c *Config) EvalDir() string          { return filepath.Join(c.HomeDir, "eval") }
+func (c *Config) GoldenTurnsPath() string  { return filepath.Join(c.EvalDir(), "golden_turns.jsonl") }
+func (c *Config) GoldenQueriesPath() string {
+	return filepath.Join(c.EvalDir(), "golden_queries.jsonl")
+}

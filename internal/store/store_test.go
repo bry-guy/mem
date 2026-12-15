@@ -166,3 +166,64 @@ func TestStoreWALFTSVecAndRebuild(t *testing.T) {
 		t.Fatalf("re-hydrate vec: %d %v", hn, err)
 	}
 }
+
+func TestJudgmentSchemaVersionSwitchingAndIsolation(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertSessionAndTurns(Session{
+		SessionID: "s-ver",
+		Harness:   "pi",
+		Repo:      "mem",
+		StartedAt: "2026-12-10T10:00:00Z",
+		UpdatedAt: "2026-12-10T10:05:00Z",
+	}, []Turn{
+		{TurnID: "s-ver:1", SessionID: "s-ver", Seq: 1, Role: "assistant", Timestamp: "2026-12-10T10:00:00Z", Text: "Both v1 and v2", ProseText: "Both v1 and v2"},
+		{TurnID: "s-ver:2", SessionID: "s-ver", Seq: 2, Role: "assistant", Timestamp: "2026-12-10T10:01:00Z", Text: "Legacy v1 only", ProseText: "Legacy v1 only"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1 has both legacy v1 (hex hash without ':') and v2 ("2.0.0:aabbccdd"). Turn 2 has only legacy v1.
+	if err := st.AppendJudgments([]Judgment{
+		{SessionID: "s-ver", TurnID: "s-ver:1", QuestionID: "flags_assumption_or_risk", ScalarValue: 0.90, Model: "m", SchemaHash: "deadbeef12345678", JudgedAt: "2026-12-10T10:00:10Z"},
+		{SessionID: "s-ver", TurnID: "s-ver:1", QuestionID: "commits_decision", ScalarValue: 0.70, Model: "m", SchemaHash: "deadbeef12345678", JudgedAt: "2026-12-10T10:00:10Z"},
+		{SessionID: "s-ver", TurnID: "s-ver:1", QuestionID: "establishes_finding", ScalarValue: 0.93, Model: "m", SchemaHash: "2.0.0:aabbccdd", JudgedAt: "2026-12-15T10:00:10Z"},
+		{SessionID: "s-ver", TurnID: "s-ver:2", QuestionID: "commits_decision", ScalarValue: 0.85, Model: "m", SchemaHash: "deadbeef12345678", JudgedAt: "2026-12-10T10:01:10Z"},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Auto mode with preferred 2.0.0:aabbccdd -> turn 1 gets ONLY v2 (no v1 mix), turn 2 seamlessly falls back to legacy v1.
+	autoMap, err := st.GetSessionJudgmentsFiltered("s-ver", "", "2.0.0:aabbccdd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(autoMap["s-ver:1"]) != 1 || autoMap["s-ver:1"][0].QuestionID != "establishes_finding" {
+		t.Fatalf("auto mode mixed schemas on turn 1: %+v", autoMap["s-ver:1"])
+	}
+	if len(autoMap["s-ver:2"]) != 1 || autoMap["s-ver:2"][0].QuestionID != "commits_decision" {
+		t.Fatalf("auto mode failed to fall back to v1 on turn 2: %+v", autoMap["s-ver:2"])
+	}
+
+	// Pinning "1.0.0" switches back to legacy v1 on both turns.
+	v1Map, err := st.GetSessionJudgmentsFiltered("s-ver", "1.0.0", "2.0.0:aabbccdd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v1Map["s-ver:1"]) != 2 || len(v1Map["s-ver:2"]) != 1 {
+		t.Fatalf("pinned 1.0.0 mismatch: t1=%+v t2=%+v", v1Map["s-ver:1"], v1Map["s-ver:2"])
+	}
+
+	// Pinning "2.0.0" returns only v2 turns.
+	v2Map, err := st.GetSessionJudgmentsFiltered("s-ver", "2.0.0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v2Map["s-ver:1"]) != 1 || len(v2Map["s-ver:2"]) != 0 {
+		t.Fatalf("pinned 2.0.0 mismatch: t1=%+v t2=%+v", v2Map["s-ver:1"], v2Map["s-ver:2"])
+	}
+}

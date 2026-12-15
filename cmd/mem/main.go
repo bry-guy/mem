@@ -171,6 +171,7 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
 	active := fs.Bool("active", false, "list recent/active sessions")
 	repo := fs.String("repo", "", "filter by repo")
+	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	limit := fs.Int("limit", 15, "max sessions")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -186,8 +187,19 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	if !*active && fs.NArg() > 0 {
 		sessionID = fs.Arg(0)
 	}
+	schemaSel := *schema
+	if schemaSel == "" {
+		schemaSel = cfg.Judge.Schema
+	}
 
-	brief, err := manifest.BuildBriefWithThreshold(st, sessionID, *repo, *limit, cfg.Judge.ThresholdFor)
+	brief, err := manifest.BuildBriefWithOptions(st, manifest.BriefOptions{
+		SessionID:       sessionID,
+		Repo:            *repo,
+		Limit:           *limit,
+		Schema:          schemaSel,
+		PreferredSchema: judge.SchemaHash(),
+		ThresholdFor:    cfg.Judge.ThresholdFor,
+	})
 	if err != nil {
 		return err
 	}
@@ -268,6 +280,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	repo := fs.String("repo", "", "filter by repo")
 	file := fs.String("file", "", "filter/boost by touched file path substring")
 	modeStr := fs.String("mode", string(search.ModeFull), "search mode: fts | fts+vec | fts+vec+judge")
+	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	limit := fs.Int("limit", 10, "max hits")
 	minScore := fs.Float64("min-score", 0, "minimum RRF score threshold")
 	if err := parseFlags(fs, args); err != nil {
@@ -288,17 +301,23 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	if st.HasVecTable() && *modeStr != string(search.ModeFTS) {
 		emb = embed.NewFromConfig(cfg.Embedder)
 	}
+	schemaSel := *schema
+	if schemaSel == "" {
+		schemaSel = cfg.Judge.Schema
+	}
 
 	start := time.Now()
 	hits, err := search.Run(context.Background(), st, search.Options{
-		Query:        query,
-		Repo:         *repo,
-		File:         *file,
-		Mode:         search.Mode(*modeStr),
-		Limit:        *limit,
-		MinScore:     *minScore,
-		Embedder:     emb,
-		ThresholdFor: cfg.Judge.ThresholdFor,
+		Query:           query,
+		Repo:            *repo,
+		File:            *file,
+		Mode:            search.Mode(*modeStr),
+		Limit:           *limit,
+		MinScore:        *minScore,
+		Embedder:        emb,
+		JudgeSchema:     schemaSel,
+		PreferredSchema: judge.SchemaHash(),
+		ThresholdFor:    cfg.Judge.ThresholdFor,
 	})
 	if err != nil {
 		return err
@@ -343,6 +362,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	repo := fs.String("repo", "", "filter by repo")
 	file := fs.String("file", "", "optional active file")
 	limit := fs.Int("limit", 0, "max pointers (default from config: 5)")
+	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	threshold := fs.Float64("threshold", -1, "abstention score threshold")
 	timeout := fs.Duration("timeout", 0, "optional wall-clock timeout (e.g. 250ms)")
 	if err := parseFlags(fs, args); err != nil {
@@ -379,16 +399,22 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	if st.HasVecTable() {
 		emb = embed.NewFromConfig(cfg.Embedder)
 	}
+	schemaSel := *schema
+	if schemaSel == "" {
+		schemaSel = cfg.Judge.Schema
+	}
 	start := time.Now()
 	hits, err := search.Run(ctx, st, search.Options{
-		Query:        query,
-		Repo:         *repo,
-		File:         *file,
-		Mode:         search.ModeFull,
-		Limit:        lim,
-		MinScore:     thresh,
-		Embedder:     emb,
-		ThresholdFor: cfg.Judge.ThresholdFor,
+		Query:           query,
+		Repo:            *repo,
+		File:            *file,
+		Mode:            search.ModeFull,
+		Limit:           lim,
+		MinScore:        thresh,
+		Embedder:        emb,
+		JudgeSchema:     schemaSel,
+		PreferredSchema: judge.SchemaHash(),
+		ThresholdFor:    cfg.Judge.ThresholdFor,
 	})
 	if err != nil {
 		return err
@@ -1117,6 +1143,7 @@ func cmdUI(args []string, globalHome string) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
 	repo := fs.String("repo", "", "filter by repo")
+	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -1125,10 +1152,16 @@ func cmdUI(args []string, globalHome string) error {
 		return err
 	}
 	defer st.Close()
+	schemaSel := *schema
+	if schemaSel == "" {
+		schemaSel = cfg.Judge.Schema
+	}
 	return ui.Run(st, ui.Options{
 		Repo:            *repo,
 		GoldenTurnsPath: cfg.GoldenTurnsPath(),
 		Embedder:        embed.NewFromConfig(cfg.Embedder),
+		Schema:          schemaSel,
+		PreferredSchema: judge.SchemaHash(),
 		ThresholdFor:    cfg.Judge.ThresholdFor,
 	})
 }

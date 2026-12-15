@@ -22,15 +22,17 @@ const (
 )
 
 type Options struct {
-	Query        string
-	Repo         string
-	File         string
-	Mode         Mode
-	Limit        int
-	MinScore     float64               // abstention threshold (used by auto-radar / eval)
-	Embedder     embed.Embedder
-	JudgeModel   string                // optional: isolate judgments to one model for fair A/B eval comparisons
-	ThresholdFor func(string) float64  // optional per-question threshold lookup (defaults to config.DefaultJudgeThreshold)
+	Query           string
+	Repo            string
+	File            string
+	Mode            Mode
+	Limit           int
+	MinScore        float64 // abstention threshold (used by auto-radar / eval)
+	Embedder        embed.Embedder
+	JudgeModel      string               // optional: isolate judgments to one model for fair A/B eval comparisons
+	JudgeSchema     string               // optional: pin judgment schema (e.g. "2.0.0", "1.0.0", or exact schema_hash); empty = auto
+	PreferredSchema string               // optional: preferred active schema_hash in auto mode before falling back to latest
+	ThresholdFor    func(string) float64 // optional per-question threshold lookup (defaults to config.DefaultJudgeThreshold)
 }
 
 type Hit struct {
@@ -192,9 +194,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 
 	// Hydrate candidate turns and compute base RRF scores.
 	type candidate struct {
-		turn       *store.Turn
-		hit        Hit
-		judgments  map[string]float64
+		turn      *store.Turn
+		hit       Hit
+		judgments map[string]float64
 	}
 	var cands []*candidate
 	bySession := make(map[string][]*candidate)
@@ -246,7 +248,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			threshFor = func(string) float64 { return config.DefaultJudgeThreshold }
 		}
 		for _, c := range cands {
-			js, err := st.GetTurnJudgmentsByModel(c.turn.TurnID, opts.JudgeModel)
+			js, err := st.GetTurnJudgmentsFiltered(c.turn.TurnID, opts.JudgeModel, opts.JudgeSchema, opts.PreferredSchema)
 			if err != nil {
 				continue
 			}
@@ -281,23 +283,54 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			var latestSupersedeID string
 
 			supQuery := `
-				SELECT t.turn_id, t.seq
+				SELECT t.turn_id, t.seq, j.schema_hash, j.judged_at, j.scalar_value
 				FROM turns t
 				JOIN judgments j ON j.turn_id = t.turn_id
-				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior' AND j.scalar_value >= ?`
-			supArgs := []any{sessID, supThresh}
+				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior'`
+			supArgs := []any{sessID}
 			if opts.JudgeModel != "" {
 				supQuery += ` AND j.model = ?`
 				supArgs = append(supArgs, opts.JudgeModel)
 			}
-			supQuery += ` ORDER BY t.seq DESC LIMIT 1`
+			supQuery += ` ORDER BY t.seq DESC`
 
 			rows, err := st.DB.Query(supQuery, supArgs...)
 			if err == nil {
-				if rows.Next() {
-					_ = rows.Scan(&latestSupersedeID, &latestSupersedeSeq)
+				byTurn := make(map[string][]store.Judgment)
+				var turnOrder []string
+				turnSeq := make(map[string]int)
+				for rows.Next() {
+					var tid, sh, jat string
+					var seq int
+					var val float64
+					if rows.Scan(&tid, &seq, &sh, &jat, &val) == nil {
+						if _, seen := turnSeq[tid]; !seen {
+							turnOrder = append(turnOrder, tid)
+							turnSeq[tid] = seq
+						}
+						byTurn[tid] = append(byTurn[tid], store.Judgment{
+							TurnID:      tid,
+							QuestionID:  "supersedes_prior",
+							ScalarValue: val,
+							SchemaHash:  sh,
+							JudgedAt:    jat,
+						})
+					}
 				}
 				_ = rows.Close()
+				for _, tid := range turnOrder {
+					filtered := store.FilterJudgmentsBySchema(byTurn[tid], opts.JudgeSchema, opts.PreferredSchema)
+					for _, j := range filtered {
+						if j.ScalarValue >= supThresh {
+							latestSupersedeID = tid
+							latestSupersedeSeq = turnSeq[tid]
+							break
+						}
+					}
+					if latestSupersedeID != "" {
+						break
+					}
+				}
 			}
 			if latestSupersedeID == "" {
 				continue

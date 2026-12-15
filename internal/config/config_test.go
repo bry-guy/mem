@@ -77,4 +77,13 @@ func TestJudgeThresholdsGlobalAndPerQuestion(t *testing.T) {
 	if got := (JudgeConfig{}).ThresholdFor("commits_decision"); got != DefaultJudgeThreshold {
 		t.Fatalf("expected default threshold %v, got %v", DefaultJudgeThreshold, got)
 	}
+
+	t.Setenv("MEM_JUDGE_SCHEMA", "1.0.0")
+	cfg, err = Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Judge.Schema != "1.0.0" {
+		t.Fatalf("expected MEM_JUDGE_SCHEMA=1.0.0, got %q", cfg.Judge.Schema)
+	}
 }
