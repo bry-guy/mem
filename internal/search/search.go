@@ -25,6 +25,7 @@ type Options struct {
 	Query           string
 	Repo            string
 	File            string
+	ExcludeSession  string // optional: exclude turns from the active session (used by auto-radar)
 	Mode            Mode
 	Limit           int
 	MinScore        float64 // abstention threshold (used by auto-radar / eval)
@@ -204,6 +205,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 	for tid := range candSet {
 		t, err := st.GetTurn(tid)
 		if err != nil || t == nil {
+			continue
+		}
+		if opts.ExcludeSession != "" && t.SessionID == opts.ExcludeSession {
 			continue
 		}
 		score := 0.0

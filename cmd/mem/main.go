@@ -361,6 +361,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
 	repo := fs.String("repo", "", "filter by repo")
 	file := fs.String("file", "", "optional active file")
+	excludeSession := fs.String("exclude-session", "", "exclude turns from this session ID (e.g. active session)")
 	limit := fs.Int("limit", 0, "max pointers (default from config: 5)")
 	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	threshold := fs.Float64("threshold", -1, "abstention score threshold")
@@ -385,6 +386,9 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		return err
 	}
 	defer st.Close()
+	if !cfg.Radar.Enabled {
+		return nil
+	}
 
 	lim := cfg.Radar.Limit
 	if *limit > 0 {
@@ -408,6 +412,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		Query:           query,
 		Repo:            *repo,
 		File:            *file,
+		ExcludeSession:  *excludeSession,
 		Mode:            search.ModeFull,
 		Limit:           lim,
 		MinScore:        thresh,

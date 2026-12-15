@@ -219,13 +219,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", (_event, ctx) => refreshSession(ctx));
 	pi.on("agent_settled", (_event, ctx) => refreshSession(ctx, true));
 
-	// Phase 3 Auto-Radar: opt-in via MEM_RADAR=1, strictly non-blocking (250ms cap), silent below abstention threshold.
+	// Phase 3 Auto-Radar: on by default (opt-out via MEM_RADAR=0 or radar.enabled=false), strictly non-blocking (250ms cap), silent below abstention threshold.
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (process.env.MEM_RADAR !== "1") return;
+		if (process.env.MEM_RADAR === "0" || process.env.MEM_RADAR === "false") return;
 		if (event.messageType !== "user" || !event.prompt || event.prompt.trim().length < 12) return;
 		const meta = getSessionMeta(ctx);
-		const args = ["radar"];
+		const args = ["radar", "--timeout", "250ms"];
 		if (meta.repo) args.push("--repo", meta.repo);
+		if (meta.sessionId) args.push("--exclude-session", meta.sessionId);
 		args.push(event.prompt.slice(0, 400));
 		try {
 			const { stdout } = await runMem(args, { cwd: ctx.cwd, timeoutMs: 250 });

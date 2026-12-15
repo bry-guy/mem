@@ -84,6 +84,15 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if strings.TrimSpace(radarEmpty) != "" {
 		t.Fatalf("expected radar abstention, got %q", radarEmpty)
 	}
+	radarExcl := runCmd("radar", "--exclude-session", "sess-e2e", "--threshold", "0.001", "SQLite WAL files")
+	if strings.TrimSpace(radarExcl) != "" {
+		t.Fatalf("expected radar to exclude current session sess-e2e, got %q", radarExcl)
+	}
+	t.Setenv("MEM_RADAR", "0")
+	radarOff := runCmd("radar", "--threshold", "0.001", "SQLite WAL files")
+	if strings.TrimSpace(radarOff) != "" {
+		t.Fatalf("expected MEM_RADAR=0 to silence radar, got %q", radarOff)
+	}
 
 	// Verify local telemetry was logged for report, brief, show, search, and radar_abstain.
 	st, err := store.Open(memHome)

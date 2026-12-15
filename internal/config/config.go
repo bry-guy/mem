@@ -104,8 +104,8 @@ func Load(homeOverride string) (*Config, error) {
 			MaxInputBytes: 16000,
 		},
 		Radar: RadarConfig{
-			Enabled:   false,
-			Threshold: 0.015,
+			Enabled:   true,
+			Threshold: 0.025,
 			Limit:     5,
 		},
 	}
@@ -236,6 +236,8 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("MEM_RADAR"); v == "1" || v == "true" {
 		cfg.Radar.Enabled = true
+	} else if v == "0" || v == "false" {
+		cfg.Radar.Enabled = false
 	}
 	if v := os.Getenv("MEM_RADAR_THRESHOLD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {

@@ -1,6 +1,6 @@
 {
   "name": "mem",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Adds each Claude Code session to mem's Ledger as it runs, and a skill for searching it and briefing past sessions",
   "author": { "name": "Bryan Smith" },
   "homepage": "https://github.com/bry-guy/mem",

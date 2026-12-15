@@ -105,8 +105,8 @@ Configure `~/.local/share/mem/config.json` (keep secrets out of config files—p
     "model": "Qwen3-Embedding-0.6B"
   },
   "radar": {
-    "enabled": false,
-    "threshold": 0.015,
+    "enabled": true,
+    "threshold": 0.025,
     "limit": 5
   }
 }
