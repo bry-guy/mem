@@ -12,7 +12,14 @@ prompt=$(printf '%s' "$prompt" | head -c 400)
 
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
 repo=""
-[ -n "$cwd" ] && repo=$(basename "$cwd")
+if [ -n "$cwd" ]; then
+  top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
+  if [ -n "$top" ]; then
+    repo=$(basename "$top")
+  else
+    repo=$(basename "$cwd")
+  fi
+fi
 
 if [ -n "$repo" ]; then
   out=$("$mem" radar --timeout 250ms --repo "$repo" "$prompt" 2>/dev/null) || exit 0
