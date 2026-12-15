@@ -21,19 +21,36 @@ type Config struct {
 const (
 	GeminiOpenAIBaseURL        = "https://generativelanguage.googleapis.com/v1beta/openai"
 	OpenRouterDecisionsBaseURL = "https://openrouter.ai/api/alpha/decisions"
+	DefaultJudgeThreshold      = 0.65
 )
 
 type JudgeConfig struct {
-	Provider   string `json:"provider"`    // "openai" (llama.cpp/ollama/vLLM/OpenAI), "gemini", "jev", "heuristic"
-	BaseURL    string `json:"base_url"`    // default: http://127.0.0.1:8080/v1 (llama-server)
-	Model      string `json:"model"`       // e.g. "gemini-2.5-flash" or "qwen3-4b"
-	APIKey     string `json:"api_key,omitempty"`
-	TeacherURL string `json:"teacher_url,omitempty"`
-	TeacherMod string `json:"teacher_model,omitempty"`
-	TeacherKey string `json:"teacher_api_key,omitempty"`
+	Provider   string             `json:"provider"`    // "openai" (llama.cpp/ollama/vLLM/OpenAI), "gemini", "jev", "heuristic"
+	BaseURL    string             `json:"base_url"`    // default: http://127.0.0.1:8080/v1 (llama-server)
+	Model      string             `json:"model"`       // e.g. "gemini-2.5-flash" or "qwen3-4b"
+	APIKey     string             `json:"api_key,omitempty"`
+	Threshold  float64            `json:"threshold,omitempty"`  // global read-time cutoff (default 0.65)
+	Thresholds map[string]float64 `json:"thresholds,omitempty"` // optional per-question overrides
+	TeacherURL string             `json:"teacher_url,omitempty"`
+	TeacherMod string             `json:"teacher_model,omitempty"`
+	TeacherKey string             `json:"teacher_api_key,omitempty"`
 	// OpenRouterProvider is sent verbatim as the request's "provider" object, OpenRouter's provider routing
 	// (https://openrouter.ai/docs/features/provider-routing), e.g. {"zdr": true, "data_collection": "deny"}.
 	OpenRouterProvider json.RawMessage `json:"openrouter_provider,omitempty"`
+}
+
+// ThresholdFor returns the configured read-time probability threshold for a given judgment question ID:
+// per-question override > global judge.threshold > DefaultJudgeThreshold (0.65).
+func (c JudgeConfig) ThresholdFor(questionID string) float64 {
+	if c.Thresholds != nil {
+		if v, ok := c.Thresholds[questionID]; ok && v > 0 && v <= 1 {
+			return v
+		}
+	}
+	if c.Threshold > 0 && c.Threshold <= 1 {
+		return c.Threshold
+	}
+	return DefaultJudgeThreshold
 }
 
 type EmbedderConfig struct {
@@ -119,6 +136,11 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("MEM_JUDGE_MODEL"); v != "" {
 		cfg.Judge.Model = v
+	}
+	if v := os.Getenv("MEM_JUDGE_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			cfg.Judge.Threshold = f
+		}
 	}
 	toOpenRouter := cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" || strings.Contains(cfg.Judge.BaseURL, "openrouter.ai")
 	if v := os.Getenv("MEM_JUDGE_API_KEY"); v != "" {

@@ -27,16 +27,16 @@ Once you run more than one agent session across repos and worktrees, three thing
 
 ### Why an External Decision Model?
 
-Agents are notoriously bad at self-reporting when they quietly guessed or got overruled ("sunk-cost rationalization"). So `mem` runs an unbiased external judge asynchronously over turns, scoring 8 discourse/execution signals + 2 triage gates:
+Agents are notoriously bad at self-reporting when they quietly guessed or got overruled ("sunk-cost rationalization"). So `mem` runs an unbiased external judge asynchronously over turns, scoring 11 domain-neutral signals + 2 triage gates:
 
-- **Signals:** `sets_direction`, `redirects_or_overrules`, `commits_decision`, `supersedes_prior`, `flags_assumption_or_risk`, `verifies_with_evidence`, `delivers_milestone`, `signals_friction`
+- **Signals:** `sets_direction`, `redirects_or_overrules`, `commits_decision`, `supersedes_prior`, `establishes_finding`, `awaits_role`, `delivers_milestone`, `verifies_with_evidence`, `states_assumption`, `flags_risk`, `signals_friction`
 - **Triage gates:** `needs_evidence`, `is_irreversible`
 
 When you (or a coordinating agent) look up history:
 - `mem brief` gives you the Manifest tip + the few turns that actually mattered—no transcript scrolling.
-- `mem search` blends **FTS5 BM25 + file-path overlap + prose-only `sqlite-vec` embeddings** via Reciprocal Rank Fusion (turns holding every query word rank above turns holding some; each hit's snippet shows where it matched), boosts decisions/redirects, and **penalizes turns superseded by a later `supersedes_prior` turn** so stale brainstorming stops leaking into new work.
+- `mem search` blends **FTS5 BM25 + file-path overlap + prose-only `sqlite-vec` embeddings** via Reciprocal Rank Fusion (turns holding every query word rank above turns holding some; each hit's snippet shows where it matched), boosts decisions/redirects/findings, and **penalizes turns superseded by a later `supersedes_prior` turn** so stale brainstorming stops leaking into new work.
 - `mem show <TURN_ID> --window 1` hydrates verbatim prose on demand (and logs every call to telemetry so you can spot coordinators bloating on raw transcripts).
-- `mem ui` opens a fast TUI (and Herdr plugin) unifying live panes and historical sessions: Manifest Contract on top, `a` to inspect Execution Anchors, `1–4` to filter the Ledger by decisions/redirects/risks, and `f` to flag any bad judgment straight into your eval set.
+- `mem ui` opens a fast Brief-first TUI (and Herdr plugin) unifying live panes and historical sessions: starts on `Brief` (Manifest state + recent turning points), `m` to expand the full Manifest + Anchors, `Tab` to rotate `Brief → Decisions → Findings → History → Risks`, live preview as you scroll, `Enter` for a full context reader with before/after turns, `/` for global search, and `f` to flag any bad judgment straight into your eval set.
 
 ---
 
@@ -93,7 +93,11 @@ Configure `~/.local/share/mem/config.json` (keep secrets out of config files—p
   "judge": {
     "provider": "decisions",
     "base_url": "https://openrouter.ai/api/alpha/decisions",
-    "model": "baseten/mammoth-1"
+    "model": "baseten/mammoth-1",
+    "threshold": 0.65,
+    "thresholds": {
+      "flags_risk": 0.75
+    }
   },
   "embedder": {
     "provider": "openai",

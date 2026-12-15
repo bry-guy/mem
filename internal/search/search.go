@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/embed"
 	"github.com/bry-guy/mem/internal/prose"
 	"github.com/bry-guy/mem/internal/store"
@@ -21,14 +22,15 @@ const (
 )
 
 type Options struct {
-	Query      string
-	Repo       string
-	File       string
-	Mode       Mode
-	Limit      int
-	MinScore   float64 // abstention threshold (used by auto-radar / eval)
-	Embedder   embed.Embedder
-	JudgeModel string // optional: isolate judgments to one model for fair A/B eval comparisons
+	Query        string
+	Repo         string
+	File         string
+	Mode         Mode
+	Limit        int
+	MinScore     float64               // abstention threshold (used by auto-radar / eval)
+	Embedder     embed.Embedder
+	JudgeModel   string                // optional: isolate judgments to one model for fair A/B eval comparisons
+	ThresholdFor func(string) float64  // optional per-question threshold lookup (defaults to config.DefaultJudgeThreshold)
 }
 
 type Hit struct {
@@ -239,6 +241,10 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 
 	// 4. Judgment weighting + supersession decay (ModeFull only)
 	if mode == ModeFull {
+		threshFor := opts.ThresholdFor
+		if threshFor == nil {
+			threshFor = func(string) float64 { return config.DefaultJudgeThreshold }
+		}
 		for _, c := range cands {
 			js, err := st.GetTurnJudgmentsByModel(c.turn.TurnID, opts.JudgeModel)
 			if err != nil {
@@ -248,22 +254,28 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 				if j.ScalarValue > c.judgments[j.QuestionID] {
 					c.judgments[j.QuestionID] = j.ScalarValue
 				}
-				if j.ScalarValue >= 0.65 {
+				if j.ScalarValue >= threshFor(j.QuestionID) {
 					c.hit.Signals = append(c.hit.Signals, fmt.Sprintf("%s=%.2f", j.QuestionID, j.ScalarValue))
 				}
 			}
 
+			riskScore := c.judgments["flags_risk"]
+			if riskScore == 0 {
+				riskScore = c.judgments["flags_assumption_or_risk"]
+			}
 			mult := 1.0
 			mult += 0.35 * c.judgments["commits_decision"]
 			mult += 0.30 * c.judgments["redirects_or_overrules"]
 			mult += 0.25 * c.judgments["sets_direction"]
+			mult += 0.25 * c.judgments["establishes_finding"]
 			mult += 0.20 * c.judgments["supersedes_prior"]
-			mult += 0.15 * c.judgments["flags_assumption_or_risk"]
+			mult += 0.15 * riskScore
 			c.hit.Score *= mult
 		}
 
-		// Supersession suppression: if a session contains a later turn with supersedes_prior >= 0.65,
+		// Supersession suppression: if a session contains a later turn with supersedes_prior >= threshold,
 		// any earlier candidate in that session is marked superseded and penalized so current decisions outrank stale ones.
+		supThresh := threshFor("supersedes_prior")
 		for sessID, list := range bySession {
 			var latestSupersedeSeq int
 			var latestSupersedeID string
@@ -272,8 +284,8 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 				SELECT t.turn_id, t.seq
 				FROM turns t
 				JOIN judgments j ON j.turn_id = t.turn_id
-				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior' AND j.scalar_value >= 0.65`
-			supArgs := []any{sessID}
+				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior' AND j.scalar_value >= ?`
+			supArgs := []any{sessID, supThresh}
 			if opts.JudgeModel != "" {
 				supQuery += ` AND j.model = ?`
 				supArgs = append(supArgs, opts.JudgeModel)

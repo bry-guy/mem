@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/embed"
@@ -175,7 +176,7 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		return err
 	}
 
-	_, st, err := openStore(*home)
+	cfg, st, err := openStore(*home)
 	if err != nil {
 		return err
 	}
@@ -186,10 +187,17 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		sessionID = fs.Arg(0)
 	}
 
-	brief, err := manifest.BuildBrief(st, sessionID, *repo, *limit)
+	brief, err := manifest.BuildBriefWithThreshold(st, sessionID, *repo, *limit, cfg.Judge.ThresholdFor)
 	if err != nil {
 		return err
 	}
+	_ = st.RecordTelemetry(store.TelemetryEvent{
+		EventType: "mem_brief",
+		Repo:      *repo,
+		SessionID: sessionID,
+		ValueNum:  float64(len(brief.KeyTurns)),
+		Meta:      map[string]any{"active": *active || sessionID == ""},
+	})
 	if *asJSON {
 		return writeJSON(out, brief)
 	}
@@ -215,14 +223,20 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	if brief.Manifest != nil {
 		mf := brief.Manifest
 		fmt.Fprintf(out, "Manifest rev:%d [%s] — %s\n", mf.Revision, manifest.FormatHerdrToken(mf), mf.Contract.Goal)
+		if mf.Contract.Summary != "" {
+			fmt.Fprintf(out, "  Summary:     %s\n", mf.Contract.Summary)
+		}
+		if w := mf.Contract.WaitingText(); w != "" {
+			fmt.Fprintf(out, "  Waiting On:  %s\n", w)
+		}
 		if len(mf.Contract.ScopeIn) > 0 {
 			fmt.Fprintf(out, "  Scope In:    %s\n", strings.Join(mf.Contract.ScopeIn, "; "))
 		}
 		if len(mf.Contract.ScopeOut) > 0 {
 			fmt.Fprintf(out, "  Scope Out:   %s\n", strings.Join(mf.Contract.ScopeOut, "; "))
 		}
-		if len(mf.Contract.ArchDecisions) > 0 {
-			fmt.Fprintf(out, "  Decisions:   %s\n", strings.Join(mf.Contract.ArchDecisions, "; "))
+		if decs := mf.Contract.AllDecisions(); len(decs) > 0 {
+			fmt.Fprintf(out, "  Decisions:   %s\n", strings.Join(decs, "; "))
 		}
 		if len(mf.Contract.Assumptions) > 0 {
 			fmt.Fprintf(out, "  Assumptions: %s\n", strings.Join(mf.Contract.Assumptions, "; "))
@@ -275,18 +289,26 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 		emb = embed.NewFromConfig(cfg.Embedder)
 	}
 
+	start := time.Now()
 	hits, err := search.Run(context.Background(), st, search.Options{
-		Query:    query,
-		Repo:     *repo,
-		File:     *file,
-		Mode:     search.Mode(*modeStr),
-		Limit:    *limit,
-		MinScore: *minScore,
-		Embedder: emb,
+		Query:        query,
+		Repo:         *repo,
+		File:         *file,
+		Mode:         search.Mode(*modeStr),
+		Limit:        *limit,
+		MinScore:     *minScore,
+		Embedder:     emb,
+		ThresholdFor: cfg.Judge.ThresholdFor,
 	})
 	if err != nil {
 		return err
 	}
+	_ = st.RecordTelemetry(store.TelemetryEvent{
+		EventType: "mem_search",
+		Repo:      *repo,
+		ValueNum:  float64(len(hits)),
+		Meta:      map[string]any{"mode": *modeStr, "duration_ms": time.Since(start).Milliseconds()},
+	})
 	if *asJSON {
 		if hits == nil {
 			hits = []search.Hit{}
@@ -322,12 +344,20 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	file := fs.String("file", "", "optional active file")
 	limit := fs.Int("limit", 0, "max pointers (default from config: 5)")
 	threshold := fs.Float64("threshold", -1, "abstention score threshold")
+	timeout := fs.Duration("timeout", 0, "optional wall-clock timeout (e.g. 250ms)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
 		return nil
+	}
+
+	ctx := context.Background()
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
 	}
 
 	cfg, st, err := openStore(*home)
@@ -349,18 +379,30 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	if st.HasVecTable() {
 		emb = embed.NewFromConfig(cfg.Embedder)
 	}
-	hits, err := search.Run(context.Background(), st, search.Options{
-		Query:    query,
-		Repo:     *repo,
-		File:     *file,
-		Mode:     search.ModeFull,
-		Limit:    lim,
-		MinScore: thresh,
-		Embedder: emb,
+	start := time.Now()
+	hits, err := search.Run(ctx, st, search.Options{
+		Query:        query,
+		Repo:         *repo,
+		File:         *file,
+		Mode:         search.ModeFull,
+		Limit:        lim,
+		MinScore:     thresh,
+		Embedder:     emb,
+		ThresholdFor: cfg.Judge.ThresholdFor,
 	})
 	if err != nil {
 		return err
 	}
+	evType := "radar_abstain"
+	if len(hits) > 0 {
+		evType = "radar_hit"
+	}
+	_ = st.RecordTelemetry(store.TelemetryEvent{
+		EventType: evType,
+		Repo:      *repo,
+		ValueNum:  float64(len(hits)),
+		Meta:      map[string]any{"duration_ms": time.Since(start).Milliseconds(), "threshold": thresh},
+	})
 	if *asJSON {
 		if hits == nil {
 			hits = []search.Hit{}
@@ -443,10 +485,11 @@ func cmdReport(args []string, globalHome string, globalJSON bool, in io.Reader, 
 	scopeIn := fs.String("scope-in", "", "comma-separated scope_in items")
 	scopeOut := fs.String("scope-out", "", "comma-separated scope_out items")
 	ifaces := fs.String("interfaces", "", "comma-separated interfaces (UI/API/schemas)")
-	decisions := fs.String("decisions", "", "comma-separated arch_decisions")
+	decisions := fs.String("decisions", "", "comma-separated key decisions")
 	assumptions := fs.String("assumptions", "", "comma-separated assumptions")
 	evidence := fs.String("evidence", "", "comma-separated evidence_paths")
-	question := fs.String("question", "", "question when NEEDS_YOU")
+	waitingOn := fs.String("waiting-on", "", "what/who this session is waiting on (for NEEDS_YOU/PARKED)")
+	question := fs.String("question", "", "legacy alias for --waiting-on")
 	computeNotes := fs.String("compute-notes", "", "compute/resource notes")
 	keySymbols := fs.String("key-symbols", "", "comma-separated key_symbols (agent anchor)")
 	deadEnds := fs.String("dead-ends", "", "comma-separated dead_ends (agent anchor)")
@@ -503,7 +546,7 @@ func cmdReport(args []string, globalHome string, globalJSON bool, in io.Reader, 
 		mf.Contract.Interfaces = splitCSV(*ifaces)
 	}
 	if *decisions != "" {
-		mf.Contract.ArchDecisions = splitCSV(*decisions)
+		mf.Contract.Decisions = splitCSV(*decisions)
 	}
 	if *assumptions != "" {
 		mf.Contract.Assumptions = splitCSV(*assumptions)
@@ -511,8 +554,10 @@ func cmdReport(args []string, globalHome string, globalJSON bool, in io.Reader, 
 	if *evidence != "" {
 		mf.Contract.EvidencePaths = splitCSV(*evidence)
 	}
-	if *question != "" {
-		mf.Contract.Question = *question
+	if *waitingOn != "" {
+		mf.Contract.WaitingOn = *waitingOn
+	} else if *question != "" {
+		mf.Contract.WaitingOn = *question
 	}
 	if *computeNotes != "" {
 		mf.Contract.ComputeNotes = *computeNotes
@@ -541,6 +586,13 @@ func cmdReport(args []string, globalHome string, globalJSON bool, in io.Reader, 
 	if err != nil {
 		return err
 	}
+	_ = st.RecordTelemetry(store.TelemetryEvent{
+		EventType: "mem_report",
+		Repo:      saved.Repo,
+		SessionID: saved.SessionID,
+		ValueNum:  float64(saved.Revision),
+		Meta:      map[string]any{"status": saved.Status},
+	})
 
 	// Best-effort Herdr passive sidebar token push when inside a Herdr pane.
 	tok := manifest.FormatHerdrToken(&saved)
@@ -1073,7 +1125,12 @@ func cmdUI(args []string, globalHome string) error {
 		return err
 	}
 	defer st.Close()
-	return ui.Run(st, ui.Options{Repo: *repo, GoldenTurnsPath: cfg.GoldenTurnsPath()})
+	return ui.Run(st, ui.Options{
+		Repo:            *repo,
+		GoldenTurnsPath: cfg.GoldenTurnsPath(),
+		Embedder:        embed.NewFromConfig(cfg.Embedder),
+		ThresholdFor:    cfg.Judge.ThresholdFor,
+	})
 }
 
 func cmdRebuild(args []string, globalHome string, globalJSON bool, out io.Writer) error {

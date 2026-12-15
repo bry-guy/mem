@@ -99,16 +99,50 @@ type Manifest struct {
 }
 
 type ManifestContract struct {
-	Goal          string   `json:"goal"`
+	// Session state
+	Goal      string `json:"goal"`
+	Summary   string `json:"summary,omitempty"`
+	WaitingOn string `json:"waiting_on,omitempty"`
+	Question  string `json:"question,omitempty"` // legacy alias for WaitingOn
+
+	// Optional handoff proof & scope
 	ScopeIn       []string `json:"scope_in,omitempty"`
 	ScopeOut      []string `json:"scope_out,omitempty"`
 	Interfaces    []string `json:"interfaces,omitempty"`
-	ArchDecisions []string `json:"arch_decisions,omitempty"`
+	Decisions     []string `json:"decisions,omitempty"`
+	ArchDecisions []string `json:"arch_decisions,omitempty"` // legacy alias for Decisions
 	ComputeNotes  string   `json:"compute_notes,omitempty"`
 	Assumptions   []string `json:"assumptions,omitempty"`
 	EvidencePaths []string `json:"evidence_paths,omitempty"`
-	Question      string   `json:"question,omitempty"`
-	Summary       string   `json:"summary,omitempty"`
+}
+
+// AllDecisions returns Decisions merged with legacy ArchDecisions.
+func (c ManifestContract) AllDecisions() []string {
+	if len(c.ArchDecisions) == 0 {
+		return c.Decisions
+	}
+	if len(c.Decisions) == 0 {
+		return c.ArchDecisions
+	}
+	seen := make(map[string]bool, len(c.Decisions)+len(c.ArchDecisions))
+	out := make([]string, 0, len(c.Decisions)+len(c.ArchDecisions))
+	for _, list := range [][]string{c.Decisions, c.ArchDecisions} {
+		for _, item := range list {
+			if !seen[item] {
+				seen[item] = true
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+// WaitingText returns WaitingOn, falling back to legacy Question.
+func (c ManifestContract) WaitingText() string {
+	if strings.TrimSpace(c.WaitingOn) != "" {
+		return strings.TrimSpace(c.WaitingOn)
+	}
+	return strings.TrimSpace(c.Question)
 }
 
 type VerifyCommand struct {
@@ -897,6 +931,60 @@ func (s *Store) GetSession(sessionID string) (*Session, error) {
 	}
 	sess.ParentSessionID = parent.String
 	return &sess, nil
+}
+
+type SessionOverview struct {
+	Session
+	TurnCount   int
+	SignalCount int
+	FirstPrompt string
+}
+
+// ListSessionOverviews returns recent sessions with turn counts, judged signal counts, and first user prompt preview.
+func (s *Store) ListSessionOverviews(repo string, limit int) ([]SessionOverview, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	query := `
+		SELECT
+			s.session_id, s.harness, s.parent_session_id, s.repo, s.cwd, s.branch, s.worktree,
+			s.started_at, s.updated_at, s.source_path, s.source_mtime, s.source_size,
+			(SELECT COUNT(*) FROM turns t WHERE t.session_id = s.session_id) AS turn_count,
+			(SELECT COUNT(DISTINCT j.turn_id) FROM judgments j JOIN turns t ON t.turn_id = j.turn_id
+			  WHERE t.session_id = s.session_id AND j.scalar_value >= 0.65) AS signal_count,
+			COALESCE((SELECT substr(t.prose_text, 1, 200) FROM turns t
+			  WHERE t.session_id = s.session_id AND t.role = 'user' AND trim(t.prose_text) != ''
+			  ORDER BY t.seq ASC LIMIT 1), '') AS first_prompt
+		FROM sessions s`
+	var args []any
+	if repo != "" {
+		query += ` WHERE s.repo = ?`
+		args = append(args, repo)
+	}
+	query += ` ORDER BY s.updated_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.DB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SessionOverview
+	for rows.Next() {
+		var ov SessionOverview
+		var parent sql.NullString
+		if err := rows.Scan(
+			&ov.SessionID, &ov.Harness, &parent, &ov.Repo, &ov.Cwd, &ov.Branch, &ov.Worktree,
+			&ov.StartedAt, &ov.UpdatedAt, &ov.SourcePath, &ov.SourceMtime, &ov.SourceSize,
+			&ov.TurnCount, &ov.SignalCount, &ov.FirstPrompt,
+		); err != nil {
+			return nil, err
+		}
+		ov.ParentSessionID = parent.String
+		out = append(out, ov)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListSessions(repo string, limit int) ([]Session, error) {

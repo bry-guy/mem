@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bry-guy/mem/internal/store"
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
@@ -45,13 +47,13 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// Phase 1: report manifest + brief + show
-	repOut := runCmd("report", "--session", "sess-e2e", "--status", "DONE", "--goal", "Single mem.db", "--assumptions", "Single host", "--json")
+	repOut := runCmd("report", "--session", "sess-e2e", "--status", "DONE", "--goal", "Single mem.db", "--decisions", "One WAL file", "--waiting-on", "Review PR", "--assumptions", "Single host", "--json")
 	if !strings.Contains(repOut, `"manifest_id": "sess-e2e:r1"`) {
 		t.Fatalf("unexpected report output: %s", repOut)
 	}
 	briefOut := runCmd("brief", "sess-e2e")
-	if !strings.Contains(briefOut, "DONE (ASSUMPTIONS:1)") {
-		t.Fatalf("brief missing formatted token: %s", briefOut)
+	if !strings.Contains(briefOut, "DONE (ASSUMPTIONS:1)") || !strings.Contains(briefOut, "One WAL file") || !strings.Contains(briefOut, "Review PR") {
+		t.Fatalf("brief missing expected fields: %s", briefOut)
 	}
 	showOut := runCmd("show", "sess-e2e:u2", "--window", "1")
 	if !strings.Contains(showOut, "single SQLite WAL") {
@@ -78,9 +80,22 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected superseding decision sess-e2e:u2 ranked #1, got %v", hits[0]["turn_id"])
 	}
 
-	radarEmpty := runCmd("radar", "--threshold", "0.05", "quantum banana astrophysics")
+	radarEmpty := runCmd("radar", "--timeout", "500ms", "--threshold", "0.05", "quantum banana astrophysics")
 	if strings.TrimSpace(radarEmpty) != "" {
 		t.Fatalf("expected radar abstention, got %q", radarEmpty)
+	}
+
+	// Verify local telemetry was logged for report, brief, show, search, and radar_abstain.
+	st, err := store.Open(memHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, ev := range []string{"mem_report", "mem_brief", "mem_show", "mem_search", "radar_abstain"} {
+		var count int
+		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM telemetry WHERE event_type = ?`, ev).Scan(&count); err != nil || count < 1 {
+			t.Fatalf("expected telemetry event %q >= 1, got count=%d err=%v", ev, count, err)
+		}
 	}
 }
 

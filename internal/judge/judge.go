@@ -26,21 +26,24 @@ type SignalDef struct {
 	Description string `json:"description"`
 }
 
-// Signals lists the 8 dogfooded signals + 2 coordinator triage gates from Checkpoint v4.
+// Signals lists the domain-neutral discourse/execution signals and coordinator triage gates (v2).
 var Signals = []SignalDef{
 	{ID: "sets_direction", Category: "signal", Description: "Introduces or fundamentally reframes the goal, north star, or hard constraints."},
-	{ID: "redirects_or_overrules", Category: "signal", Description: "Pushes back, trims scope, rejects a proposal, or overrides an agent choice."},
-	{ID: "commits_decision", Category: "signal", Description: "Locks an architectural, tooling, or implementation choice moving forward."},
-	{ID: "supersedes_prior", Category: "signal", Description: "Invalidates or replaces an earlier decision, design, or file approach."},
-	{ID: "flags_assumption_or_risk", Category: "signal", Description: "States an unverified assumption, tradeoff, blind spot, or failure mode."},
-	{ID: "verifies_with_evidence", Category: "signal", Description: "Backs a claim with measurements, benchmarks, test runs, or screenshots."},
-	{ID: "delivers_milestone", Category: "signal", Description: "Produces a concrete artifact, checkpoint, diff, passing test, or handoff."},
+	{ID: "redirects_or_overrules", Category: "signal", Description: "Pushes back, trims scope, revokes approval, rejects a proposal, or overrides an earlier choice."},
+	{ID: "commits_decision", Category: "signal", Description: "Locks in a decision, explicit approval, standing preference, or strategy/implementation choice moving forward."},
+	{ID: "supersedes_prior", Category: "signal", Description: "Invalidates or replaces an earlier decision, plan, or approach."},
+	{ID: "establishes_finding", Category: "signal", Description: "Establishes a concrete root cause, diagnosis, or factual discovery from inspecting evidence, code, logs, or sources."},
+	{ID: "awaits_role", Category: "signal", Description: "Hands off or pauses expecting another role (human, coordinator, or another agent) to answer, approve, or act before proceeding."},
+	{ID: "delivers_milestone", Category: "signal", Description: "Produces a concrete artifact, checkpoint, diff, verified result, or completed handoff."},
+	{ID: "verifies_with_evidence", Category: "signal", Description: "Backs a claim with measurements, benchmarks, test runs, screenshots, or primary sources."},
+	{ID: "states_assumption", Category: "signal", Description: "States an unverified assumption or precondition that has not yet been confirmed."},
+	{ID: "flags_risk", Category: "signal", Description: "Identifies a concrete failure mode, regression, security/data-loss hazard, or operational risk (excluding routine minor tradeoffs)."},
 	{ID: "signals_friction", Category: "signal", Description: "Detects a blocker, retry loop, context loss, or coordination breakdown."},
-	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires deterministic proof (tests, screenshot, benchmark) before merge."},
-	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action (schema/data migration, deleting tests, public API break, infra/secrets)."},
+	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires concrete proof (tests, screenshot, benchmark, verification) before acceptance."},
+	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action (data/schema migration, destructive delete, external publish, infra/secrets)."},
 }
 
-const promptVersion = "checkpoint-v4-signals-v1"
+const promptVersion = "checkpoint-v5-signals-v2"
 
 // SchemaHash uniquely identifies the current signal schema + prompt version.
 func SchemaHash() string {
@@ -364,14 +367,23 @@ func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, er
 	if containsAny(low, "too complicated", "stop ", "don't ", "do not ", "instead", "over-engineered", "cut ", "wrong", "no, ", "reject", "trim") {
 		scores["redirects_or_overrules"] = 0.82
 	}
-	if containsAny(low, "decided", "lock ", "locked", "let's use", "we will use", "switch to", "going with", "baseline") {
+	if containsAny(low, "decided", "lock ", "locked", "let's use", "we will use", "switch to", "going with", "baseline", "i prefer", "i definitely want", "approved") {
 		scores["commits_decision"] = 0.80
 	}
 	if containsAny(low, "instead of", "replace", "supersede", "drop ", "killed", "no longer", "reversed") {
 		scores["supersedes_prior"] = 0.82
 	}
-	if containsAny(low, "assume", "assumption", "risk", "blind spot", "tradeoff", "catch", "fragile", "caveat", "warning") {
-		scores["flags_assumption_or_risk"] = 0.78
+	if containsAny(low, "root cause", "what went wrong", "the problem was", "turned out to be", "diagnosed") {
+		scores["establishes_finding"] = 0.80
+	}
+	if containsAny(low, "want me to", "should we", "which of those", "waiting on", "say the word", "ready for your") {
+		scores["awaits_role"] = 0.78
+	}
+	if containsAny(low, "assume", "assumption", "assuming", "unverified") {
+		scores["states_assumption"] = 0.76
+	}
+	if containsAny(low, "risk", "failure mode", "data loss", "regression", "security", "corrupt") {
+		scores["flags_risk"] = 0.78
 	}
 	if containsAny(low, "passed", "benchmark", "measured", "screenshot", "test suite", "verified", "ok ") || (in.Turn.LastExitCode != nil && *in.Turn.LastExitCode == 0 && len(in.Turn.Tools) > 0) {
 		scores["verifies_with_evidence"] = 0.76

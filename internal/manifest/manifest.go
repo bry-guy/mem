@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/store"
 )
 
@@ -149,6 +150,14 @@ func gitOut(dir string, args ...string) (string, error) {
 
 // BuildBrief assembles a concise briefing for one session (or recent active sessions when sessionID=="").
 func BuildBrief(st *store.Store, sessionID, repo string, limit int) (*Brief, error) {
+	return BuildBriefWithThreshold(st, sessionID, repo, limit, nil)
+}
+
+// BuildBriefWithThreshold builds a briefing using an optional per-question probability threshold function.
+func BuildBriefWithThreshold(st *store.Store, sessionID, repo string, limit int, thresholdFor func(string) float64) (*Brief, error) {
+	if thresholdFor == nil {
+		thresholdFor = func(string) float64 { return config.DefaultJudgeThreshold }
+	}
 	if limit <= 0 {
 		limit = 10
 	}
@@ -198,12 +207,20 @@ func BuildBrief(st *store.Store, sessionID, repo string, limit int) (*Brief, err
 	}
 
 	keySignals := map[string]bool{
-		"sets_direction":          true,
-		"redirects_or_overrules":  true,
-		"commits_decision":        true,
-		"supersedes_prior":        true,
-		"delivers_milestone":      true,
-		"verifies_with_evidence":  true,
+		"sets_direction":         true,
+		"redirects_or_overrules": true,
+		"commits_decision":       true,
+		"supersedes_prior":       true,
+		"establishes_finding":    true,
+		"awaits_role":            true,
+		"delivers_milestone":     true,
+		"verifies_with_evidence": true,
+	}
+	riskSignals := map[string]bool{
+		"flags_risk":               true,
+		"states_assumption":        true,
+		"flags_assumption_or_risk": true,
+		"signals_friction":         true,
 	}
 
 	for _, t := range turns {
@@ -211,11 +228,11 @@ func BuildBrief(st *store.Store, sessionID, repo string, limit int) (*Brief, err
 		var hitKey []string
 		isRisk := false
 		for _, j := range js {
-			if j.ScalarValue >= 0.65 {
+			if j.ScalarValue >= thresholdFor(j.QuestionID) {
 				if keySignals[j.QuestionID] {
 					hitKey = append(hitKey, fmt.Sprintf("%s=%.2f", j.QuestionID, j.ScalarValue))
 				}
-				if j.QuestionID == "flags_assumption_or_risk" || j.QuestionID == "signals_friction" {
+				if riskSignals[j.QuestionID] {
 					isRisk = true
 					hitKey = append(hitKey, fmt.Sprintf("%s=%.2f", j.QuestionID, j.ScalarValue))
 				}
