@@ -1,9 +1,23 @@
 {
   "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "async": true, "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mem-ingest.sh\"" }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          { "type": "command", "async": true, "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mem-ingest.sh\"" }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mem-ingest.sh\"" }
+          { "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mem-ingest.sh\" --final" }
         ]
       }
     ]

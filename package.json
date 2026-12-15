@@ -1,6 +1,6 @@
 {
   "name": "@bry-guy/mem",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Human-on-the-loop Ledger, Manifest briefing, judgment triage, and hybrid memory for coding agents",
   "type": "module",
   "keywords": ["pi-package", "pi", "memory", "herdr"],

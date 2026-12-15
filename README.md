@@ -127,11 +127,10 @@ mem stats --since 30d --export ~/.local/share/mem/baseline.json
 
 ### 4. Wire Claude Code, Pi & Herdr
 
-Once `baseline.json` is locked:
+Once `baseline.json` is locked, rebuild and install the matching CLI (`mise run build` and `mise run install`) before updating the plugins: version 0.2 uses `mem refresh`. Claude tool completions and pi turn ends refresh the Ledger during active runs, at most once a minute per transcript. Stop/settle always flushes. This is event-driven: a silent tool call does not wake a timer. Embedding and optional judging run in the background; their latency is separate from ingest.
 
 ```bash
-# Claude Code plugin: a Stop hook that ingests and embeds each session (and judges it under MEM_AUTO_JUDGE=1), plus
-# the mem skill. In Claude Code itself: /plugin install mem --marketplace bry-guy/mem
+# Install the Claude Code plugin and its mem skill
 claude plugin marketplace add bry-guy/mem
 claude plugin install mem@mem
 

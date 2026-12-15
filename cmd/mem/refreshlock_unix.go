@@ -1,0 +1,26 @@
+//go:build unix
+
+package main
+
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+func lockRefreshFile(f *os.File, wait bool) (bool, error) {
+	mode := syscall.LOCK_EX
+	if !wait {
+		mode |= syscall.LOCK_NB
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), mode)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !wait && errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+}
