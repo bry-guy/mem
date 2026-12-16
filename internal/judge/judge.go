@@ -26,26 +26,26 @@ type SignalDef struct {
 	Description string `json:"description"`
 }
 
-// Signals lists the domain-neutral discourse/execution signals and coordinator triage gates (v2).
+// Signals lists the domain-neutral discourse/execution signals and coordinator triage gates (v3).
 var Signals = []SignalDef{
-	{ID: "sets_direction", Category: "signal", Description: "Introduces or fundamentally reframes the goal, north star, or hard constraints."},
+	{ID: "sets_direction", Category: "signal", Description: "Sets, changes, or reframes the goal, priorities, standing policy, or hard constraints for the work (including casual user steering)."},
 	{ID: "redirects_or_overrules", Category: "signal", Description: "Pushes back, trims scope, revokes approval, rejects a proposal, or overrides an earlier choice."},
-	{ID: "commits_decision", Category: "signal", Description: "Locks in a decision, explicit approval, standing preference, or strategy/implementation choice moving forward."},
+	{ID: "commits_decision", Category: "signal", Description: "Locks in a decision, explicit approval ('sounds fine', 'do it', 'approved'), standing preference, or strategy/implementation choice moving forward."},
 	{ID: "supersedes_prior", Category: "signal", Description: "Invalidates or replaces an earlier decision, plan, or approach."},
 	{ID: "establishes_finding", Category: "signal", Description: "Establishes a concrete root cause, diagnosis, or factual discovery from inspecting evidence, code, logs, or sources."},
-	{ID: "awaits_role", Category: "signal", Description: "Hands off or pauses expecting another role (human, coordinator, or another agent) to answer, approve, or act before proceeding."},
+	{ID: "needs_input", Category: "signal", Description: "Work is explicitly paused or blocked waiting on an answer, approval, decision, or action from a human, another agent, or external actor before continuing (NOT routine answers, summaries, or polite 'let me know' sign-offs)."},
 	{ID: "delivers_milestone", Category: "signal", Description: "Produces a concrete artifact, checkpoint, diff, verified result, or completed handoff."},
 	{ID: "verifies_with_evidence", Category: "signal", Description: "Backs a claim with measurements, benchmarks, test runs, screenshots, or primary sources."},
-	{ID: "states_assumption", Category: "signal", Description: "States an unverified assumption or precondition that has not yet been confirmed."},
-	{ID: "flags_risk", Category: "signal", Description: "Identifies a concrete failure mode, regression, security/data-loss hazard, or operational risk (excluding routine minor tradeoffs)."},
+	{ID: "states_assumption", Category: "signal", Description: "States an unverified precondition baked into a plan, decision, or shipped change that has not been confirmed (NOT casual troubleshooting guesses or open questions)."},
+	{ID: "flags_risk", Category: "signal", Description: "Identifies a substantive technical, operational, security, or business hazard — such as a potential race condition, data loss, security/sandbox escape, unresolved ambiguity that could break the plan, or potential cost overrun (NOT low-stakes code quality nitpicks, deferred cleanup, or routine summary footers)."},
 	{ID: "signals_friction", Category: "signal", Description: "Detects a blocker, retry loop, context loss, or coordination breakdown."},
-	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires concrete proof (tests, screenshot, benchmark, verification) before acceptance."},
-	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action (data/schema migration, destructive delete, external publish, infra/secrets)."},
+	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires concrete proof (tests, screenshot, benchmark, verification) before acceptance (NOT routine questions or turns that already supplied proof)."},
+	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action such as a production deploy, destructive delete, data/schema migration, publishing/merging shared external state, or changing live infra/secrets (NOT local edits, reversible config tweaks, or routine commits/pushes to a personal branch)."},
 }
 
 const (
-	SchemaSemver  = "2.0.0"
-	promptVersion = "checkpoint-v5-signals-v2"
+	SchemaSemver  = "3.0.0"
+	promptVersion = "checkpoint-v6-signals-v3"
 )
 
 // SchemaHash uniquely identifies the current signal schema + prompt version as "<semver>:<hash8>".
@@ -380,7 +380,7 @@ func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, er
 		scores["establishes_finding"] = 0.80
 	}
 	if containsAny(low, "want me to", "should we", "which of those", "waiting on", "say the word", "ready for your") {
-		scores["awaits_role"] = 0.78
+		scores["needs_input"] = 0.78
 	}
 	if containsAny(low, "assume", "assumption", "assuming", "unverified") {
 		scores["states_assumption"] = 0.76
@@ -424,6 +424,18 @@ type RunResult struct {
 	SchemaHash   string `json:"schema_hash"`
 	TurnsJudged  int    `json:"turns_judged"`
 	TurnsSkipped int    `json:"turns_skipped"`
+}
+
+// BuildTurnInput attaches brief prior-turn context from the store so callers (backfill and eval) judge identically.
+func BuildTurnInput(st *store.Store, t store.Turn) TurnInput {
+	prevSnippet := ""
+	if st != nil && t.Seq > 1 {
+		win, _ := st.GetTurnsWindow(t.SessionID, t.Seq-1, 0)
+		if len(win) > 0 {
+			prevSnippet = prose.HeadTail(judgeBody(win[0]), 240)
+		}
+	}
+	return TurnInput{Turn: t, PrevSnippet: prevSnippet}
 }
 
 func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions) (*RunResult, error) {
@@ -489,14 +501,7 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 		if err != nil || t == nil {
 			continue
 		}
-		prevSnippet := ""
-		if t.Seq > 1 {
-			win, _ := st.GetTurnsWindow(t.SessionID, t.Seq-1, 0)
-			if len(win) > 0 {
-				prevSnippet = prose.HeadTail(judgeBody(win[0]), 240)
-			}
-		}
-		pending = append(pending, TurnInput{Turn: *t, PrevSnippet: prevSnippet})
+		pending = append(pending, BuildTurnInput(st, *t))
 	}
 
 	if len(pending) == 0 {

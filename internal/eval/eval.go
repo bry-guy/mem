@@ -273,7 +273,7 @@ func evalJudge(ctx context.Context, st *store.Store, j judge.Judge, items []Gold
 				harness = sess.Harness
 			}
 			if len(preds) == 0 {
-				res, err := j.JudgeTurn(ctx, judge.TurnInput{Turn: *t})
+				res, err := j.JudgeTurn(ctx, judge.BuildTurnInput(st, *t))
 				if err != nil {
 					return nil, fmt.Errorf("eval judge %s: %w", gt.TurnID, err)
 				}

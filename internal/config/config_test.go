@@ -57,7 +57,7 @@ func TestOpenRouterKeyOnlyGoesToOpenRouter(t *testing.T) {
 
 func TestJudgeThresholdsGlobalAndPerQuestion(t *testing.T) {
 	home := t.TempDir()
-	raw := `{"judge":{"threshold":0.70,"thresholds":{"flags_risk":0.82,"awaits_role":0.55}}}`
+	raw := `{"judge":{"threshold":0.70,"thresholds":{"flags_risk":0.82,"needs_input":0.55}}}`
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestJudgeThresholdsGlobalAndPerQuestion(t *testing.T) {
 	if got := cfg.Judge.ThresholdFor("flags_risk"); got != 0.82 {
 		t.Fatalf("expected per-question threshold 0.82, got %v", got)
 	}
-	if got := cfg.Judge.ThresholdFor("awaits_role"); got != 0.55 {
+	if got := cfg.Judge.ThresholdFor("needs_input"); got != 0.55 {
 		t.Fatalf("expected per-question threshold 0.55, got %v", got)
 	}
 	if got := (JudgeConfig{}).ThresholdFor("commits_decision"); got != DefaultJudgeThreshold {

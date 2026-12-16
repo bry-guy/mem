@@ -234,7 +234,8 @@ func BuildBriefWithOptions(st *store.Store, opts BriefOptions) (*Brief, error) {
 		"commits_decision":       true,
 		"supersedes_prior":       true,
 		"establishes_finding":    true,
-		"awaits_role":            true,
+		"needs_input":            true,
+		"awaits_role":            true, // legacy v2 alias
 		"delivers_milestone":     true,
 		"verifies_with_evidence": true,
 	}

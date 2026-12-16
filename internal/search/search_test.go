@@ -72,6 +72,41 @@ func TestHybridSearchAndSupersessionSuppression(t *testing.T) {
 	}
 }
 
+func TestUnrelatedLaterSupersessionDoesNotPenalizeEarlierTopic(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	t1Text := "Keep pi-sync instead of switching to Mutagen for workspace mirroring"
+	t2Text := "Drop kubectl token step from Phase 1 cluster checklist"
+	_ = st.UpsertSessionAndTurns(store.Session{
+		SessionID: "s-long", Harness: "pi", Repo: "brain", StartedAt: "2026-12-10T10:00:00Z", UpdatedAt: "2026-12-10T12:00:00Z",
+	}, []store.Turn{
+		{TurnID: "s-long:mutagen", SessionID: "s-long", Seq: 10, Role: "assistant", Timestamp: "2026-12-10T10:00:00Z", Text: t1Text, ProseText: prose.Strip(t1Text), ProseHash: prose.Hash(prose.Strip(t1Text)), Repo: "brain"},
+		{TurnID: "s-long:kubectl", SessionID: "s-long", Seq: 500, Role: "assistant", Timestamp: "2026-12-10T12:00:00Z", Text: t2Text, ProseText: prose.Strip(t2Text), ProseHash: prose.Hash(prose.Strip(t2Text)), Repo: "brain"},
+	})
+	_ = st.AppendJudgments([]store.Judgment{
+		{SessionID: "s-long", TurnID: "s-long:kubectl", QuestionID: "supersedes_prior", ScalarValue: 0.95, Confidence: 0.95, Probs: map[string]float64{"yes": 0.95}, Model: "m", SchemaHash: "3.0.0:abc", JudgedAt: "2026-12-10T12:01:00Z"},
+	}, false)
+
+	hits, err := Run(context.Background(), st, Options{
+		Query: "Mutagen workspace mirroring",
+		Mode:  ModeFull,
+		Limit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].TurnID != "s-long:mutagen" {
+		t.Fatalf("expected only mutagen hit, got %+v", hits)
+	}
+	if hits[0].Superseded {
+		t.Fatalf("unrelated later supersession must not mark earlier topic superseded: %+v", hits[0])
+	}
+}
+
 func TestHitSnippetShowsMatchedChunk(t *testing.T) {
 	long := strings.Repeat("filler words here ", 300) + "the sqlite-vec chunk join"
 	tr := &store.Turn{TurnID: "s1:t2", Text: long, ProseText: prose.Strip(long)}

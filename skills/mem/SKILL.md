@@ -22,8 +22,8 @@ Bash (`--json` for structured output). Both harnesses keep the current session i
   SESSION_ID`) before reading raw transcripts.
 - **When `<mem_radar>` injects pointers**: inspect relevant turn IDs with `mem show TURN_ID [--window N]` instead of
   guessing from the snippet alone.
-- **When finishing a unit of work, parking, or pausing for another role** (`DONE`, `PARTIAL`, `PARKED`, `NEEDS_YOU` /
-  `awaits_role`): publish a terse Manifest with `mem report` (`status`, `goal`, `summary`, and `waiting_on`,
+- **When finishing a unit of work, parking, or pausing for input** (`DONE`, `PARTIAL`, `PARKED`, `NEEDS_YOU` /
+  `needs_input`): publish a terse Manifest with `mem report` (`status`, `goal`, `summary`, and `waiting_on`,
   `decisions`, `assumptions`, `evidence`, or `dead-ends` as applicable).
 
 ## Commands

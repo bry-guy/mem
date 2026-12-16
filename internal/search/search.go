@@ -279,61 +279,21 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			c.hit.Score *= mult
 		}
 
-		// Supersession suppression: if a session contains a later turn with supersedes_prior >= threshold,
-		// any earlier candidate in that session is marked superseded and penalized so current decisions outrank stale ones.
+		// Supersession suppression: if a later turn in the same session that ALSO matched this query
+		// has supersedes_prior >= threshold, penalize earlier matching candidates in that session so
+		// current decisions outrank stale ones without letting unrelated late turns in long sessions
+		// penalize earlier topics (and avoiding N+1 per-session DB scans).
 		supThresh := threshFor("supersedes_prior")
-		for sessID, list := range bySession {
+		for _, list := range bySession {
+			if len(list) < 2 {
+				continue
+			}
 			var latestSupersedeSeq int
 			var latestSupersedeID string
-
-			supQuery := `
-				SELECT t.turn_id, t.seq, j.schema_hash, j.judged_at, j.scalar_value
-				FROM turns t
-				JOIN judgments j ON j.turn_id = t.turn_id
-				WHERE t.session_id = ? AND j.question_id = 'supersedes_prior'`
-			supArgs := []any{sessID}
-			if opts.JudgeModel != "" {
-				supQuery += ` AND j.model = ?`
-				supArgs = append(supArgs, opts.JudgeModel)
-			}
-			supQuery += ` ORDER BY t.seq DESC`
-
-			rows, err := st.DB.Query(supQuery, supArgs...)
-			if err == nil {
-				byTurn := make(map[string][]store.Judgment)
-				var turnOrder []string
-				turnSeq := make(map[string]int)
-				for rows.Next() {
-					var tid, sh, jat string
-					var seq int
-					var val float64
-					if rows.Scan(&tid, &seq, &sh, &jat, &val) == nil {
-						if _, seen := turnSeq[tid]; !seen {
-							turnOrder = append(turnOrder, tid)
-							turnSeq[tid] = seq
-						}
-						byTurn[tid] = append(byTurn[tid], store.Judgment{
-							TurnID:      tid,
-							QuestionID:  "supersedes_prior",
-							ScalarValue: val,
-							SchemaHash:  sh,
-							JudgedAt:    jat,
-						})
-					}
-				}
-				_ = rows.Close()
-				for _, tid := range turnOrder {
-					filtered := store.FilterJudgmentsBySchema(byTurn[tid], opts.JudgeSchema, opts.PreferredSchema)
-					for _, j := range filtered {
-						if j.ScalarValue >= supThresh {
-							latestSupersedeID = tid
-							latestSupersedeSeq = turnSeq[tid]
-							break
-						}
-					}
-					if latestSupersedeID != "" {
-						break
-					}
+			for _, c := range list {
+				if c.judgments["supersedes_prior"] >= supThresh && c.turn.Seq > latestSupersedeSeq {
+					latestSupersedeSeq = c.turn.Seq
+					latestSupersedeID = c.turn.TurnID
 				}
 			}
 			if latestSupersedeID == "" {

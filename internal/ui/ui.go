@@ -68,7 +68,7 @@ const (
 // Right-pane views (rotated with Tab when right pane is focused).
 const (
 	viewBrief     = iota // Manifest state + recent turning points (default landing view)
-	viewDecisions        // commits_decision, sets_direction, redirects_or_overrules, supersedes_prior, delivers_milestone, awaits_role
+	viewDecisions        // commits_decision, sets_direction, redirects_or_overrules, supersedes_prior, delivers_milestone, needs_input
 	viewFindings         // establishes_finding
 	viewHistory          // all prose turns
 	viewRisks            // flags_risk, states_assumption, legacy flags_assumption_or_risk, signals_friction, is_irreversible, needs_evidence
@@ -410,10 +410,10 @@ func buildTurnRow(t store.Turn, judgments []store.Judgment, thresholdFor func(st
 		}
 		row.Signals = append(row.Signals, fmt.Sprintf("%s %.2f", j.QuestionID, j.ScalarValue))
 		switch j.QuestionID {
-		case "awaits_role":
+		case "needs_input", "awaits_role":
 			row.Kinds["decision"] = true
 			row.Kinds["brief"] = true
-			addLabel("Awaits Role")
+			addLabel("Needs Input")
 		case "commits_decision", "sets_direction":
 			row.Kinds["decision"] = true
 			row.Kinds["brief"] = true
@@ -443,7 +443,7 @@ func buildTurnRow(t store.Turn, judgments []store.Judgment, thresholdFor func(st
 	}
 
 	switch {
-	case seenLabel["Awaits Role"]:
+	case seenLabel["Needs Input"]:
 		row.Glyph = "?"
 	case seenLabel["Redirect"]:
 		row.Glyph = "↩"
