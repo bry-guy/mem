@@ -718,6 +718,41 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	return nil
 }
 
+func applyJudgeOverride(cfg *config.JudgeConfig, provider, model string) {
+	if provider != "" {
+		cfg.Provider = provider
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "decisions", "openrouter-decisions", "mammoth", "jev":
+			cfg.BaseURL = config.OpenRouterDecisionsBaseURL
+			if cfg.APIKey == "" {
+				cfg.APIKey = os.Getenv("OPENROUTER_API_KEY")
+			}
+			if model == "" {
+				if strings.EqualFold(provider, "jev") {
+					cfg.Model = "typesafe/jev-1.14"
+				} else {
+					cfg.Model = "baseten/mammoth-1"
+				}
+			}
+		case "gemini-decisions", "gemini-decision":
+			cfg.BaseURL = config.GeminiDecisionsBaseURL
+			cfg.APIKey = os.Getenv("GEMINI_API_KEY")
+			if model == "" {
+				cfg.Model = "gemini-decision-2"
+			}
+		case "gemini":
+			cfg.BaseURL = config.GeminiOpenAIBaseURL
+			cfg.APIKey = os.Getenv("GEMINI_API_KEY")
+			if model == "" {
+				cfg.Model = "gemini-3.5-flash-lite"
+			}
+		}
+	}
+	if model != "" {
+		cfg.Model = model
+	}
+}
+
 func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, deferToolTail bool) error {
 	fs := flag.NewFlagSet("judge", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
@@ -729,7 +764,7 @@ func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, 
 	force := fs.Bool("force", false, "re-judge already judged turns")
 	proseOnly := fs.Bool("prose-only", true, "skip empty-prose tool-call hops with exit code 0 (saves ~75% judge calls)")
 	concurrency := fs.Int("concurrency", 4, "parallel judge worker requests")
-	provider := fs.String("provider", "", "override judge provider (decisions|mammoth|jev|openai|gemini|heuristic)")
+	provider := fs.String("provider", "", "override judge provider (decisions|gemini-decisions|mammoth|jev|openai|gemini|heuristic)")
 	model := fs.String("model", "", "override judge model")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -740,18 +775,7 @@ func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, 
 		return err
 	}
 	defer st.Close()
-	if *provider != "" {
-		cfg.Judge.Provider = *provider
-		if (*provider == "decisions" || *provider == "openrouter-decisions" || *provider == "mammoth" || *provider == "jev") && cfg.Judge.APIKey == "" {
-			cfg.Judge.APIKey = os.Getenv("OPENROUTER_API_KEY")
-		}
-		if *provider == "gemini" && cfg.Judge.APIKey == "" {
-			cfg.Judge.APIKey = os.Getenv("GEMINI_API_KEY")
-		}
-	}
-	if *model != "" {
-		cfg.Judge.Model = *model
-	}
+	applyJudgeOverride(&cfg.Judge, *provider, *model)
 
 	sinceISO := ""
 	if *since != "" {
@@ -850,7 +874,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 	limit := fs.Int("limit", 150, "sample size for bootstrap / compare")
 	top := fs.Int("top", 30, "top disagreements for bootstrap-turns")
 	threshold := fs.Float64("threshold", -1, "abstention threshold (default from config radar.threshold)")
-	judgeProv := fs.String("judge-provider", "", "override judge provider (openai|gemini|jev|heuristic)")
+	judgeProv := fs.String("judge-provider", "", "override judge provider (decisions|gemini-decisions|openai|gemini|jev|heuristic)")
 	judgeMod := fs.String("judge-model", "", "override judge model")
 	embedProv := fs.String("embed-provider", "", "override embedder provider (openai|gemini|local-hash)")
 	embedMod := fs.String("embed-model", "", "override embedder model")
@@ -863,15 +887,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 		return err
 	}
 	defer st.Close()
-	if *judgeProv != "" {
-		cfg.Judge.Provider = *judgeProv
-		if *judgeProv == "gemini" && cfg.Judge.APIKey == "" {
-			cfg.Judge.APIKey = os.Getenv("GEMINI_API_KEY")
-		}
-	}
-	if *judgeMod != "" {
-		cfg.Judge.Model = *judgeMod
-	}
+	applyJudgeOverride(&cfg.Judge, *judgeProv, *judgeMod)
 	if *embedProv != "" {
 		cfg.Embedder.Provider = *embedProv
 		if *embedProv == "gemini" && cfg.Embedder.APIKey == "" {

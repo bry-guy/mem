@@ -20,6 +20,7 @@ type Config struct {
 
 const (
 	GeminiOpenAIBaseURL        = "https://generativelanguage.googleapis.com/v1beta/openai"
+	GeminiDecisionsBaseURL     = "https://generativelanguage.googleapis.com/v1beta/decisions"
 	OpenRouterDecisionsBaseURL = "https://openrouter.ai/api/alpha/decisions"
 	DefaultJudgeThreshold      = 0.65
 )
@@ -161,7 +162,7 @@ func applyEnv(cfg *Config) {
 			if k := os.Getenv("OPENROUTER_API_KEY"); k != "" && toOpenRouter {
 				cfg.Judge.APIKey = k
 			}
-		case "gemini":
+		case "gemini", "gemini-decisions", "gemini-decision":
 			if k := os.Getenv("GEMINI_API_KEY"); k != "" {
 				cfg.Judge.APIKey = k
 			}
@@ -174,6 +175,13 @@ func applyEnv(cfg *Config) {
 		}
 		if os.Getenv("MEM_JUDGE_MODEL") == "" && cfg.Judge.Model == "local-judge" {
 			cfg.Judge.Model = "gemini-3.5-flash-lite"
+		}
+	case "gemini-decisions", "gemini-decision":
+		if os.Getenv("MEM_JUDGE_URL") == "" && cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" {
+			cfg.Judge.BaseURL = GeminiDecisionsBaseURL
+		}
+		if os.Getenv("MEM_JUDGE_MODEL") == "" && cfg.Judge.Model == "local-judge" {
+			cfg.Judge.Model = "gemini-decision-2"
 		}
 	case "openrouter-decisions", "decisions", "systemone", "mammoth":
 		if os.Getenv("MEM_JUDGE_URL") == "" && cfg.Judge.BaseURL == "http://127.0.0.1:8080/v1" {

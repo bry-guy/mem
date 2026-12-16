@@ -98,3 +98,44 @@ func TestDecisionsJudgeAdapter(t *testing.T) {
 		t.Fatalf("expected 0.91, got %v", res.Scores["commits_decision"])
 	}
 }
+
+func TestGeminiDecisionsJudgeAdapter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/decisions" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if r.Header.Get("x-goog-api-key") != "g-key" {
+			t.Errorf("missing x-goog-api-key header: %q", r.Header.Get("x-goog-api-key"))
+		}
+		var req struct {
+			Model     string                    `json:"model"`
+			Input     string                    `json:"input"`
+			Questions map[string]map[string]any `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if req.Model != "gemini-decision-2" || req.Input == "" || len(req.Questions) != len(Signals) {
+			t.Errorf("unexpected request: model=%s input_len=%d qlen=%d", req.Model, len(req.Input), len(req.Questions))
+		}
+		answers := make(map[string]any, len(Signals))
+		for _, s := range Signals {
+			val := 0.03
+			if s.ID == "needs_input" {
+				val = 0.88
+			}
+			answers[s.ID] = map[string]any{"type": "noul", "confidence": 0.92, "noul": val}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer srv.Close()
+
+	j := &DecisionsJudge{EndpointURL: srv.URL + "/v1beta/decisions", Model: "gemini-decision-2", APIKey: "g-key", GeminiMode: true}
+	res, err := j.JudgeTurn(context.Background(), TurnInput{Turn: store.Turn{TurnID: "t2", Role: "assistant", ProseText: "Ready to deploy — approve before I run?"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scores["needs_input"] != 0.88 {
+		t.Fatalf("expected 0.88, got %v", res.Scores["needs_input"])
+	}
+}

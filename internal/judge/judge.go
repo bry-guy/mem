@@ -90,6 +90,22 @@ func NewFromConfig(cfg config.JudgeConfig) Judge {
 			APIKey:  cfg.APIKey,
 			Client:  &http.Client{Timeout: 90 * time.Second},
 		}
+	case "gemini-decisions", "gemini-decision":
+		endpoint := strings.TrimRight(cfg.BaseURL, "/")
+		if endpoint == "" || strings.Contains(endpoint, "127.0.0.1:8080") || strings.Contains(endpoint, "openrouter.ai") {
+			endpoint = config.GeminiDecisionsBaseURL
+		}
+		model := cfg.Model
+		if model == "" || model == "local-judge" || strings.HasPrefix(model, "baseten/") {
+			model = "gemini-decision-2"
+		}
+		return &DecisionsJudge{
+			EndpointURL: endpoint,
+			Model:       model,
+			APIKey:      cfg.APIKey,
+			GeminiMode:  true,
+			Client:      &http.Client{Timeout: 60 * time.Second},
+		}
 	case "openrouter-decisions", "decisions", "systemone", "mammoth", "jev":
 		endpoint := strings.TrimRight(cfg.BaseURL, "/")
 		if endpoint == "" || strings.Contains(endpoint, "127.0.0.1:8080") {
@@ -235,18 +251,23 @@ func (j *OpenAIJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, err
 }
 
 // DecisionsJudge calls the OpenRouter Decisions / TypeSafe System One API
-// (POST https://openrouter.ai/api/alpha/decisions or /v1/systemone), supporting
-// baseten/mammoth-1, typesafe/jev-1.14, jaredpalmer/kev-4b, and self-hosted Kev.
+// (POST https://openrouter.ai/api/alpha/decisions or /v1/systemone) or Google's
+// Gemini Decisions API (POST https://generativelanguage.googleapis.com/v1beta/decisions
+// when GeminiMode is true).
 type DecisionsJudge struct {
 	EndpointURL string
 	Model       string
 	APIKey      string
 	Provider    json.RawMessage // OpenRouter provider routing, sent as "provider" when set
+	GeminiMode  bool            // true = Gemini Decisions API (input string + x-goog-api-key header)
 	Client      *http.Client
 }
 
 func (j *DecisionsJudge) ModelID() string {
 	if j.Model == "" {
+		if j.GeminiMode {
+			return "gemini-decision-2"
+		}
 		return "baseten/mammoth-1"
 	}
 	return j.Model
@@ -276,13 +297,34 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 		state["last_exit_code"] = *in.Turn.LastExitCode
 	}
 
-	payload := map[string]any{
-		"model":     j.ModelID(),
-		"state":     state,
-		"questions": questions,
-	}
-	if len(j.Provider) > 0 {
-		payload["provider"] = j.Provider
+	var payload map[string]any
+	if j.GeminiMode {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Role: %s\nSeq: %d\nRepo: %s\n", in.Turn.Role, in.Turn.Seq, in.Turn.Repo)
+		if in.PrevSnippet != "" {
+			fmt.Fprintf(&sb, "Previous turn: %s\n", in.PrevSnippet)
+		}
+		if len(in.Turn.TouchedFiles) > 0 {
+			fmt.Fprintf(&sb, "Touched files: %s\n", strings.Join(in.Turn.TouchedFiles, ", "))
+		}
+		if in.Turn.LastExitCode != nil {
+			fmt.Fprintf(&sb, "Last exit code: %d\n", *in.Turn.LastExitCode)
+		}
+		fmt.Fprintf(&sb, "\nTurn text:\n%s", prose.HeadTail(judgeBody(in.Turn), 2400))
+		payload = map[string]any{
+			"model":     j.ModelID(),
+			"input":     sb.String(),
+			"questions": questions,
+		}
+	} else {
+		payload = map[string]any{
+			"model":     j.ModelID(),
+			"state":     state,
+			"questions": questions,
+		}
+		if len(j.Provider) > 0 {
+			payload["provider"] = j.Provider
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -291,7 +333,11 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 
 	url := j.EndpointURL
 	if url == "" {
-		url = config.OpenRouterDecisionsBaseURL
+		if j.GeminiMode {
+			url = config.GeminiDecisionsBaseURL
+		} else {
+			url = config.OpenRouterDecisionsBaseURL
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -299,7 +345,11 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if j.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+j.APIKey)
+		if j.GeminiMode {
+			req.Header.Set("x-goog-api-key", j.APIKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+j.APIKey)
+		}
 	}
 	client := j.Client
 	if client == nil {
