@@ -339,33 +339,13 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 			url = config.OpenRouterDecisionsBaseURL
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if j.APIKey != "" {
-		if j.GeminiMode {
-			req.Header.Set("x-goog-api-key", j.APIKey)
-		} else {
-			req.Header.Set("Authorization", "Bearer "+j.APIKey)
-		}
-	}
 	client := j.Client
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("decisions request %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := j.postWithRetry(ctx, client, url, body)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("decisions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var parsed struct {
@@ -386,6 +366,45 @@ func (j *DecisionsJudge) JudgeTurn(ctx context.Context, in TurnInput) (*Result, 
 		scores[s.ID] = clamp01(ans.Noul)
 	}
 	return makeResult(j.ModelID(), scores), nil
+}
+
+func (j *DecisionsJudge) postWithRetry(ctx context.Context, client *http.Client, url string, body []byte) ([]byte, error) {
+	backoffs := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if j.APIKey != "" {
+			if j.GeminiMode {
+				req.Header.Set("x-goog-api-key", j.APIKey)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+j.APIKey)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("decisions request %s: %w", url, err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if resp.StatusCode < 300 {
+			return raw, nil
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) && attempt < len(backoffs) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoffs[attempt]):
+				continue
+			}
+		}
+		return nil, fmt.Errorf("decisions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
 }
 
 // HeuristicJudge is a fast deterministic offline judge for unit tests and zero-server dry runs.
