@@ -33,7 +33,7 @@ func main() {
 	}
 }
 
-func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+func run(args []string, stdin io.Reader, stdout, _ io.Writer) error {
 	// Allow leading global --home / --json flags before subcommand.
 	var globalHome string
 	var globalJSON bool
@@ -849,7 +849,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 	noSave := fs.Bool("no-save", false, "do not persist this eval run to eval_runs")
 	limit := fs.Int("limit", 150, "sample size for bootstrap / compare")
 	top := fs.Int("top", 30, "top disagreements for bootstrap-turns")
-	threshold := fs.Float64("threshold", 0.015, "abstention threshold")
+	threshold := fs.Float64("threshold", -1, "abstention threshold (default from config radar.threshold)")
 	judgeProv := fs.String("judge-provider", "", "override judge provider (openai|gemini|jev|heuristic)")
 	judgeMod := fs.String("judge-model", "", "override judge model")
 	embedProv := fs.String("embed-provider", "", "override embedder provider (openai|gemini|local-hash)")
@@ -886,7 +886,11 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 	case "run":
 		j := judge.NewFromConfig(cfg.Judge)
 		emb := embed.NewFromConfig(cfg.Embedder)
-		rep, err := eval.Run(context.Background(), st, j, emb, cfg.GoldenTurnsPath(), cfg.GoldenQueriesPath(), *threshold)
+		abstThresh := cfg.Radar.Threshold
+		if *threshold >= 0 {
+			abstThresh = *threshold
+		}
+		rep, err := eval.Run(context.Background(), st, j, emb, cfg.GoldenTurnsPath(), cfg.GoldenQueriesPath(), abstThresh)
 		if err != nil {
 			return err
 		}

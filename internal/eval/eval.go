@@ -263,11 +263,9 @@ func evalJudge(ctx context.Context, st *store.Store, j judge.Judge, items []Gold
 		}
 		// Prefer stored judgments for THIS exact model+schema; otherwise call judge live.
 		preds := make(map[string]float64)
-		js, _ := st.GetTurnJudgmentsByModel(gt.TurnID, j.ModelID())
+		js, _ := st.GetTurnJudgmentsFiltered(gt.TurnID, j.ModelID(), judge.SchemaHash(), judge.SchemaHash())
 		for _, item := range js {
-			if item.SchemaHash == judge.SchemaHash() {
-				preds[item.QuestionID] = item.ScalarValue
-			}
+			preds[item.QuestionID] = item.ScalarValue
 		}
 		harness := ""
 		if t, _ := st.GetTurn(gt.TurnID); t != nil {
@@ -371,14 +369,15 @@ func evalRetrieval(ctx context.Context, st *store.Store, emb embed.Embedder, jud
 		}
 		t0 := time.Now()
 		hits, err := search.Run(ctx, st, search.Options{
-			Query:      gq.Query,
-			Repo:       gq.Repo,
-			File:       gq.File,
-			Mode:       mode,
-			Limit:      5,
-			MinScore:   minScore,
-			Embedder:   emb,
-			JudgeModel: judgeModel,
+			Query:           gq.Query,
+			Repo:            gq.Repo,
+			File:            gq.File,
+			Mode:            mode,
+			Limit:           5,
+			MinScore:        minScore,
+			Embedder:        emb,
+			JudgeModel:      judgeModel,
+			PreferredSchema: judge.SchemaHash(),
 		})
 		if err != nil {
 			return rep, err
