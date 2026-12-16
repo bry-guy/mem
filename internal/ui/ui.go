@@ -71,7 +71,7 @@ const (
 	viewDecisions        // commits_decision, sets_direction, redirects_or_overrules, supersedes_prior, delivers_milestone, needs_input
 	viewFindings         // establishes_finding
 	viewHistory          // all prose turns
-	viewRisks            // flags_risk, states_assumption, legacy flags_assumption_or_risk, signals_friction, is_irreversible, needs_evidence
+	viewRisks            // flags_risk, states_assumption, legacy flags_assumption_or_risk, signals_friction, is_irreversible
 	viewCount
 )
 
@@ -436,7 +436,7 @@ func buildTurnRow(t store.Turn, judgments []store.Judgment, thresholdFor func(st
 		case "states_assumption":
 			row.Kinds["risk"] = true
 			addLabel("Assumption")
-		case "signals_friction", "needs_evidence":
+		case "signals_friction":
 			row.Kinds["risk"] = true
 			addLabel("Friction")
 		}

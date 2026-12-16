@@ -30,7 +30,7 @@ Once you run more than one agent session across repos and worktrees, three thing
 Agents are notoriously bad at self-reporting when they quietly guessed or got overruled ("sunk-cost rationalization"). So `mem` runs an unbiased external judge asynchronously over turns, scoring 11 domain-neutral signals + 2 triage gates:
 
 - **Signals:** `sets_direction`, `redirects_or_overrules`, `commits_decision`, `supersedes_prior`, `establishes_finding`, `needs_input`, `delivers_milestone`, `verifies_with_evidence`, `states_assumption`, `flags_risk`, `signals_friction`
-- **Triage gates:** `needs_evidence`, `is_irreversible`
+- **Triage gate:** `is_irreversible`
 
 When you (or a coordinating agent) look up history:
 - `mem brief` gives you the Manifest tip + the few turns that actually mattered—no transcript scrolling.

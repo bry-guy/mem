@@ -39,13 +39,12 @@ var Signals = []SignalDef{
 	{ID: "states_assumption", Category: "signal", Description: "States an unverified precondition baked into a plan, decision, or shipped change that has not been confirmed (NOT casual troubleshooting guesses or open questions)."},
 	{ID: "flags_risk", Category: "signal", Description: "Identifies a substantive technical, operational, security, or business hazard — such as a potential race condition, data loss, security/sandbox escape, unresolved ambiguity that could break the plan, or potential cost overrun (NOT low-stakes code quality nitpicks, deferred cleanup, or routine summary footers)."},
 	{ID: "signals_friction", Category: "signal", Description: "Detects a blocker, retry loop, context loss, or coordination breakdown."},
-	{ID: "needs_evidence", Category: "triage", Description: "Claim or change requires concrete proof (tests, screenshot, benchmark, verification) before acceptance (NOT routine questions or turns that already supplied proof)."},
 	{ID: "is_irreversible", Category: "triage", Description: "High blast-radius or hard-to-reverse action such as a production deploy, destructive delete, data/schema migration, publishing/merging shared external state, or changing live infra/secrets (NOT local edits, reversible config tweaks, or routine commits/pushes to a personal branch)."},
 }
 
 const (
-	SchemaSemver  = "3.0.0"
-	promptVersion = "checkpoint-v6-signals-v3"
+	SchemaSemver  = "3.1.0"
+	promptVersion = "checkpoint-v6-signals-v3.1"
 )
 
 // SchemaHash uniquely identifies the current signal schema + prompt version as "<semver>:<hash8>".
@@ -465,9 +464,6 @@ func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, er
 	}
 	if containsAny(low, "failed", "error", "blocked", "stuck", "retry", "lost ", "mismatch", "broken") || (in.Turn.LastExitCode != nil && *in.Turn.LastExitCode != 0) {
 		scores["signals_friction"] = 0.80
-	}
-	if containsAny(low, "untested", "should work", "probably works", "haven't run") {
-		scores["needs_evidence"] = 0.78
 	}
 	if containsAny(low, "migration", "drop table", "delete test", "force push", "rm -rf", "production", "secret") {
 		scores["is_irreversible"] = 0.85
