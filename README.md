@@ -113,9 +113,10 @@ Configure `~/.local/share/mem/config.json` (keep secrets out of config files—p
 ```
 
 Other supported providers work out of the box via env or flags:
-- **OpenRouter Decisions / System One** (`baseten/mammoth-1`, `typesafe/jev-1.14`, `jaredpalmer/kev-4b`): `MEM_JUDGE_PROVIDER=decisions` + `OPENROUTER_API_KEY`. `judge.openrouter_provider` is sent verbatim as OpenRouter's [provider routing](https://openrouter.ai/docs/features/provider-routing) object, e.g. `{"zdr": true, "data_collection": "deny"}` for zero data retention.
+- **Google Gemini Decisions API** (`gemini-decision-2`, `$0.10 / 1M` input tokens, `$0` output, ~155ms median): `MEM_JUDGE_PROVIDER=gemini-decisions` + `GEMINI_API_KEY` (hits `POST https://generativelanguage.googleapis.com/v1beta/decisions`).
+- **OpenRouter Decisions / System One** (`baseten/mammoth-1`, `google/gemini-decision-2`, `typesafe/jev-1.14`, `jaredpalmer/kev-4b`): `MEM_JUDGE_PROVIDER=decisions` + `OPENROUTER_API_KEY`. `judge.openrouter_provider` is sent verbatim as OpenRouter's [provider routing](https://openrouter.ai/docs/features/provider-routing) object, e.g. `{"zdr": true, "data_collection": "deny"}` for zero data retention.
 - **Self-hosted Kev** (`python -m kev.serve --run jaredpalmer/kev-4b --port 8082`, `KEV_DTYPE=fp32` for repeatable scores): `"provider": "decisions"`, `"base_url": "http://127.0.0.1:8082/v1/systemone"`, and the `model` its `GET /v1/models` lists. `OPENROUTER_API_KEY` is only sent to OpenRouter; set `MEM_JUDGE_API_KEY` if the server uses `KEV_API_KEY`.
-- **Google Gemini API** (AI Studio / AI Ultra credits): `MEM_JUDGE_PROVIDER=gemini` (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, etc.) & `MEM_EMBED_PROVIDER=gemini` (`gemini-embedding-001` / `gemini-embedding-2`) + `GEMINI_API_KEY`
+- **Google Gemini OpenAI-compat API** (generative fallback / embeddings): `MEM_JUDGE_PROVIDER=gemini` (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, etc.) & `MEM_EMBED_PROVIDER=gemini` (`gemini-embedding-001` / `gemini-embedding-2`) + `GEMINI_API_KEY`
 - **Any OpenAI-compatible server** (`llama-server`, Ollama, vLLM, OpenRouter chat): `MEM_JUDGE_PROVIDER=openai` / `MEM_EMBED_PROVIDER=openai`
 
 ### 3. Capture Your Uncontaminated Baseline First (Phase 0)
