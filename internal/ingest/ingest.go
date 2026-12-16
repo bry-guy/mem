@@ -200,13 +200,14 @@ func detectHarness(path string) string {
 }
 
 type piEntry struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id"`
-	ParentID  *string         `json:"parentId"`
-	Timestamp string          `json:"timestamp"`
-	Cwd       string          `json:"cwd"`
-	Message   json.RawMessage `json:"message"`
-	ParentSes string          `json:"parentSessionId"`
+	Type              string          `json:"type"`
+	ID                string          `json:"id"`
+	ParentID          *string         `json:"parentId"`
+	Timestamp         string          `json:"timestamp"`
+	Cwd               string          `json:"cwd"`
+	Message           json.RawMessage `json:"message"`
+	ParentSes         string          `json:"parentSessionId"`
+	ParentSessionPath string          `json:"parentSession"`
 }
 
 type piMessage struct {
@@ -232,6 +233,7 @@ func ParsePiFile(path string, gitCache map[string]gitInfo) (store.Session, []sto
 	byID := make(map[string]piEntry)
 	var ordered []piEntry
 	var lastLeafID string
+	var parentSessionPath string
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 256*1024), 32*1024*1024)
@@ -256,6 +258,9 @@ func ParsePiFile(path string, gitCache map[string]gitInfo) (store.Session, []sto
 			}
 			if e.ParentSes != "" {
 				sess.ParentSessionID = e.ParentSes
+			}
+			if e.ParentSessionPath != "" {
+				parentSessionPath = e.ParentSessionPath
 			}
 			continue
 		}
@@ -303,10 +308,25 @@ func ParsePiFile(path string, gitCache map[string]gitInfo) (store.Session, []sto
 	sess.Branch = gi.Branch
 	sess.Worktree = gi.Worktree
 
+	// When a Pi session was forked from a parentSession JSONL, Pi copies the shared prefix
+	// verbatim with the parent's entry IDs. Skip those inherited entries so turns aren't
+	// stored, embedded, judged, and returned twice across parent and child sessions.
+	var inheritedIDs map[string]bool
+	if parentSessionPath != "" {
+		parentID, ids := collectParentPiMessageIDs(parentSessionPath, 8)
+		if sess.ParentSessionID == "" && parentID != "" {
+			sess.ParentSessionID = parentID
+		}
+		inheritedIDs = ids
+	}
+
 	var turns []store.Turn
 	seq := 0
 	for _, e := range active {
 		if e.Type != "message" || len(e.Message) == 0 {
+			continue
+		}
+		if e.ID != "" && inheritedIDs[e.ID] {
 			continue
 		}
 		var m piMessage
@@ -705,8 +725,92 @@ func resolveGit(cwd string, cache map[string]gitInfo) gitInfo {
 			}
 		}
 	}
+	if gi.Repo == "pi-projects" {
+		if proj := piProjectName(cwd); proj != "" {
+			gi.Repo = proj
+		}
+	}
 	cache[cwd] = gi
 	return gi
+}
+
+// piProjectName extracts <project> from a cwd under .../pi-projects/<project>(/...).
+func piProjectName(cwd string) string {
+	clean := filepath.ToSlash(filepath.Clean(cwd))
+	const marker = "/pi-projects/"
+	idx := strings.Index(clean, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := clean[idx+len(marker):]
+	if rest == "" {
+		return ""
+	}
+	name := strings.SplitN(rest, "/", 2)[0]
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	return name
+}
+
+// collectParentPiMessageIDs walks a Pi session's parentSession chain (up to maxDepth)
+// and returns the immediate parent's session ID plus the union of ancestor message entry IDs.
+func collectParentPiMessageIDs(parentPath string, maxDepth int) (string, map[string]bool) {
+	ids := make(map[string]bool)
+	visited := make(map[string]bool)
+	cur := parentPath
+	var immediateParentID string
+
+	for depth := 0; depth < maxDepth && cur != "" && !visited[cur]; depth++ {
+		visited[cur] = true
+		f, err := os.Open(cur)
+		if err != nil {
+			if depth == 0 {
+				immediateParentID = sessionIDFromFilename(cur)
+			}
+			break
+		}
+		var nextParent string
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 256*1024), 32*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var e struct {
+				Type              string `json:"type"`
+				ID                string `json:"id"`
+				ParentSessionPath string `json:"parentSession"`
+			}
+			if json.Unmarshal([]byte(line), &e) != nil {
+				continue
+			}
+			if e.Type == "session" {
+				if depth == 0 && e.ID != "" {
+					immediateParentID = e.ID
+				}
+				if e.ParentSessionPath != "" {
+					nextParent = e.ParentSessionPath
+				}
+				continue
+			}
+			if e.Type == "message" && e.ID != "" {
+				ids[e.ID] = true
+			}
+		}
+		_ = f.Close()
+		cur = nextParent
+	}
+	return immediateParentID, ids
+}
+
+func sessionIDFromFilename(path string) string {
+	base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	if idx := strings.LastIndex(base, "_"); idx >= 0 && idx+1 < len(base) {
+		return base[idx+1:]
+	}
+	return base
 }
 
 func gitCmd(dir string, args ...string) (string, error) {

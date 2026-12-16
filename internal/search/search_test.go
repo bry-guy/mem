@@ -120,3 +120,39 @@ func TestHitSnippetShowsMatchedChunk(t *testing.T) {
 		t.Fatalf("default snippet = %q", got)
 	}
 }
+
+func TestAbstentionUsesPreJudgmentBaseScore(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Single-word weak FTS match gives baseScore = 1/(60+1) ~= 0.0164 (below MinScore 0.025).
+	// Heavy judgment signals would boost hit.Score to ~0.036, which must NOT defeat MinScore abstention.
+	text := "Tuning baroque instruments requires careful temperament selection"
+	_ = st.UpsertSessionAndTurns(store.Session{
+		SessionID: "s-abs", Harness: "pi", Repo: "mem", StartedAt: "2026-12-10T10:00:00Z", UpdatedAt: "2026-12-10T10:00:00Z",
+	}, []store.Turn{
+		{TurnID: "s-abs:t1", SessionID: "s-abs", Seq: 1, Role: "assistant", Timestamp: "2026-12-10T10:00:00Z", Text: text, ProseText: prose.Strip(text), ProseHash: prose.Hash(prose.Strip(text)), Repo: "mem"},
+	})
+	_ = st.AppendJudgments([]store.Judgment{
+		{SessionID: "s-abs", TurnID: "s-abs:t1", QuestionID: "commits_decision", ScalarValue: 0.99, Confidence: 0.99, Probs: map[string]float64{"yes": 0.99}, Model: "m", SchemaHash: "3.0.0:abc", JudgedAt: "2026-12-10T10:01:00Z"},
+		{SessionID: "s-abs", TurnID: "s-abs:t1", QuestionID: "establishes_finding", ScalarValue: 0.99, Confidence: 0.99, Probs: map[string]float64{"yes": 0.99}, Model: "m", SchemaHash: "3.0.0:abc", JudgedAt: "2026-12-10T10:01:00Z"},
+		{SessionID: "s-abs", TurnID: "s-abs:t1", QuestionID: "sets_direction", ScalarValue: 0.99, Confidence: 0.99, Probs: map[string]float64{"yes": 0.99}, Model: "m", SchemaHash: "3.0.0:abc", JudgedAt: "2026-12-10T10:01:00Z"},
+	}, false)
+
+	// Query shares only one word ("baroque"), so allWords is false and baseScore ~= 0.0164 < 0.025.
+	hits, err := Run(context.Background(), st, Options{
+		Query:    "baroque harpsichord meantone",
+		Mode:     ModeFull,
+		MinScore: 0.025,
+		Limit:    5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected abstention when baseScore < MinScore despite judgment boost, got %+v", hits)
+	}
+}

@@ -137,3 +137,53 @@ func TestRunIncrementalSkip(t *testing.T) {
 		t.Fatalf("second ingest should skip unchanged: %+v err=%v", r2, err)
 	}
 }
+
+func TestParsePiForkDeduplicatesParentTurns(t *testing.T) {
+	dir := t.TempDir()
+	parentPath := filepath.Join(dir, "2026-12-14T00-00-00Z_parent-sess-1.jsonl")
+	childPath := filepath.Join(dir, "2026-12-15T00-00-00Z_child-sess-1.jsonl")
+
+	parentLines := `{"type":"session","version":3,"id":"parent-sess-1","timestamp":"2026-12-14T00:00:00Z","cwd":"/tmp"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-14T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Shared question"}]}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-14T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Shared answer"}]}}
+`
+	childLines := `{"type":"session","version":3,"id":"child-sess-1","timestamp":"2026-12-15T00:00:00Z","cwd":"/tmp","parentSession":"` + filepath.ToSlash(parentPath) + `"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-14T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Shared question"}]}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-14T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Shared answer"}]}}
+{"type":"message","id":"u2","parentId":"a1","timestamp":"2026-12-15T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"New child follow-up"}]}}
+`
+	if err := os.WriteFile(parentPath, []byte(parentLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childPath, []byte(childLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, turns, err := ParsePiFile(childPath, map[string]gitInfo{})
+	if err != nil {
+		t.Fatalf("ParsePiFile: %v", err)
+	}
+	if sess.ParentSessionID != "parent-sess-1" {
+		t.Fatalf("expected ParentSessionID=parent-sess-1, got %q", sess.ParentSessionID)
+	}
+	if len(turns) != 1 || turns[0].Text != "New child follow-up" {
+		t.Fatalf("expected only 1 post-fork turn, got %d: %+v", len(turns), turns)
+	}
+}
+
+func TestPiProjectNameDerivation(t *testing.T) {
+	cases := []struct {
+		cwd  string
+		want string
+	}{
+		{"/Users/brain/.pi/agent/pi-projects/castaway", "castaway"},
+		{"/Users/brain/.pi/agent/pi-projects/homelab/manifests", "homelab"},
+		{"/Users/brain/.pi/agent/pi-projects", ""},
+		{"/Users/brain/dev/mem", ""},
+	}
+	for _, tc := range cases {
+		if got := piProjectName(tc.cwd); got != tc.want {
+			t.Errorf("piProjectName(%q) = %q, want %q", tc.cwd, got, tc.want)
+		}
+	}
+}

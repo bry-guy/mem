@@ -197,6 +197,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 	type candidate struct {
 		turn      *store.Turn
 		hit       Hit
+		baseScore float64
 		judgments map[string]float64
 	}
 	var cands []*candidate
@@ -224,7 +225,8 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			score += 1.0 / (rrfK + 5.0)
 		}
 		c := &candidate{
-			turn: t,
+			turn:      t,
+			baseScore: score,
 			hit: Hit{
 				TurnID:    t.TurnID,
 				SessionID: t.SessionID,
@@ -318,7 +320,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 
 	var out []Hit
 	for _, c := range cands {
-		if opts.MinScore > 0 && c.hit.Score < opts.MinScore {
+		if opts.MinScore > 0 && (c.baseScore < opts.MinScore || c.hit.Score < opts.MinScore) {
 			continue
 		}
 		out = append(out, c.hit)
