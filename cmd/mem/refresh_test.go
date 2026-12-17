@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +109,75 @@ func TestRefreshPulseAutoJudgesWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestRefreshRecoversOtherSessionAfterJudgeFailure(t *testing.T) {
+	home := refreshTestHome(t)
+	st := refreshTestStore(t, home)
+	runRefreshTest(t, home, refreshTestTranscript(t, home, "off"), "off")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "cold start", http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{}"}}]}`)
+	}))
+	defer server.Close()
+	t.Setenv("MEM_AUTO_JUDGE", "1")
+	t.Setenv("MEM_JUDGE_PROVIDER", "openai")
+	t.Setenv("MEM_JUDGE_URL", server.URL)
+	first := refreshTestTranscript(t, home, "first")
+	err := cmdRefresh([]string{"--file", first, "--session", "first", "--final"}, home, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "cold start") {
+		t.Fatalf("expected failed first pass, got %v", err)
+	}
+
+	t.Setenv("MEM_JUDGE_URL", server.URL+"/other")
+	runRefreshTest(t, home, refreshTestTranscript(t, home, "other"), "other")
+	if len(refreshTestJudgments(t, st, "first")) != 0 {
+		t.Fatal("another destination picked up the failed turn")
+	}
+	t.Setenv("MEM_JUDGE_URL", server.URL)
+	second := refreshTestTranscript(t, home, "second")
+	runRefreshTest(t, home, second, "second")
+	runRefreshTest(t, home, second, "second", "--final")
+	if calls.Load() != 4 || len(refreshTestJudgments(t, st, "first")) != 1 ||
+		len(refreshTestJudgments(t, st, "second")) != 1 || len(refreshTestJudgments(t, st, "off")) != 0 {
+		t.Fatalf("want one failure, three successes and no idle calls; got %d calls", calls.Load())
+	}
+}
+
+func TestRefreshBusyJudgePreservesFinalToolTail(t *testing.T) {
+	home := refreshTestHome(t)
+	t.Setenv("MEM_AUTO_JUDGE", "1")
+	first := refreshTestTranscript(t, home, "first")
+	appendRefreshTestTranscript(t, first, `{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"Testing."},{"type":"toolCall","name":"bash","arguments":{}}]}}
+`)
+	second := refreshTestTranscript(t, home, "second")
+	runRefreshTest(t, home, first, "first")
+	runRefreshTest(t, home, second, "second", "--final")
+	st := refreshTestStore(t, home)
+	if len(refreshTestJudgments(t, st, "first")["first:a1"]) != 0 {
+		t.Fatal("another session's final flush judged a live tool call")
+	}
+	locked, err := withRefreshLock(filepath.Join(home, "judge.lock"), false, func(_ *os.File) error {
+		runRefreshTest(t, home, first, "first", "--final")
+		if len(refreshTestJudgments(t, st, "first")["first:a1"]) != 0 {
+			t.Fatal("busy automatic pass bypassed the lock")
+		}
+		if err := cmdJudge(nil, home, false, io.Discard, false); err == nil {
+			t.Fatal("manual judge ignored the lock")
+		}
+		return nil
+	})
+	if !locked || err != nil {
+		t.Fatalf("lock: %v, %v", locked, err)
+	}
+	runRefreshTest(t, home, second, "second", "--final")
+	if len(refreshTestJudgments(t, st, "first")["first:a1"]) == 0 {
+		t.Fatal("lost final tool turn when judge was busy")
+	}
+}
+
 func TestRefreshWaitsForFoldedToolResult(t *testing.T) {
 	home := refreshTestHome(t)
 	t.Setenv("MEM_AUTO_JUDGE", "1")
@@ -189,9 +262,10 @@ func refreshTestHome(t *testing.T) string {
 func refreshTestTranscript(t *testing.T, home, session string) string {
 	t.Helper()
 	file := filepath.Join(home, session+".jsonl")
-	data := fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-01-01T10:00:00Z"}
-{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":%q}}
-`, session, refreshFirstTurn)
+	now := time.Now().UTC().Format(time.RFC3339)
+	data := fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":%q}
+{"type":"message","id":"u1","parentId":null,"timestamp":%q,"message":{"role":"user","content":%q}}
+`, session, now, now, refreshFirstTurn)
 	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}

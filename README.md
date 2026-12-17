@@ -153,6 +153,10 @@ export MEM_AUTO_JUDGE=1
 herdr plugin link ~/dev/mem
 ```
 
+**Automatic judge catch-up** is off by default. With `MEM_AUTO_JUDGE=1`, a refresh makes eligible turns from that session available to other refreshes in the same mem home. Only turns dated within the past 24 hours qualify. Each pass tries up to 64 of the newest incomplete turns across opted-in sessions, for up to 24 hours from first eligibility. It uses the same provider, endpoint, model and provider routing settings. Complete judgments for the current model and schema are skipped before the limit. No pending work means no judge requests.
+
+Only one judge pass runs per home, with up to four concurrent requests by default. A busy automatic pass skips instead of waiting; failed or skipped work can be picked up on the next eligible refresh. There is no timer. A concurrent manual `mem judge` reports that the judge is busy. Use `mem judge --session SESSION_ID` for explicit backfill, including older turns.
+
 Herdr plugins can't bind keys; add one to `~/.config/herdr/config.toml`:
 
 ```toml

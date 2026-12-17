@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -753,7 +754,7 @@ func applyJudgeOverride(cfg *config.JudgeConfig, provider, model string) {
 	}
 }
 
-func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, deferToolTail bool) error {
+func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, auto bool) error {
 	fs := flag.NewFlagSet("judge", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
@@ -786,19 +787,32 @@ func cmdJudge(args []string, globalHome string, globalJSON bool, out io.Writer, 
 		sinceISO = t.Format("2006-01-02T15:04:05Z")
 	}
 
-	j := judge.NewFromConfig(cfg.Judge)
-	res, err := judge.RunOverStore(context.Background(), st, j, judge.RunOptions{
-		DeferToolTail: deferToolTail,
-		SessionID:     *sessionID,
-		TurnID:        *turnID,
-		SinceISO:      sinceISO,
-		Limit:         *limit,
-		Force:         *force,
-		ProseOnly:     *proseOnly,
-		Concurrency:   *concurrency,
+	opts := judge.RunOptions{
+		SessionID:   *sessionID,
+		TurnID:      *turnID,
+		SinceISO:    sinceISO,
+		Limit:       *limit,
+		Force:       *force,
+		ProseOnly:   *proseOnly,
+		Concurrency: *concurrency,
+	}
+	if auto {
+		opts.AutoScope = judge.AutoScope(cfg.Judge)
+	}
+	var res *judge.RunResult
+	locked, err := withRefreshLock(filepath.Join(st.HomeDir, "judge.lock"), false, func(_ *os.File) error {
+		var runErr error
+		res, runErr = judge.RunOverStore(context.Background(), st, judge.NewFromConfig(cfg.Judge), opts)
+		return runErr
 	})
 	if err != nil {
 		return err
+	}
+	if !locked {
+		if auto {
+			return nil
+		}
+		return fmt.Errorf("another judge pass is running; retry when it finishes")
 	}
 	if *asJSON {
 		return writeJSON(out, res)

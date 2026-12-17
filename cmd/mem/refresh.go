@@ -12,6 +12,7 @@ import (
 
 	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/ingest"
+	"github.com/bry-guy/mem/internal/judge"
 )
 
 func withRefreshLock(path string, final bool, fn func(*os.File) error) (bool, error) {
@@ -30,7 +31,7 @@ func withRefreshLock(path string, final bool, fn func(*os.File) error) (bool, er
 func cmdRefresh(args []string, home string, out io.Writer) error {
 	fs := flag.NewFlagSet("refresh", flag.ContinueOnError)
 	file := fs.String("file", "", "single JSONL transcript")
-	id := fs.String("session", "", "session to embed and optionally judge")
+	id := fs.String("session", "", "session to embed and include in optional judge catch-up")
 	final := fs.Bool("final", false, "wait for any current refresh and flush without throttling")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -54,6 +55,7 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 		return err
 	}
 	lock := filepath.Join(dir, fmt.Sprintf("%x", sha256.Sum256([]byte(path))))
+	auto := os.Getenv("MEM_AUTO_JUDGE") == "1"
 	var enrich bool
 	_, err = withRefreshLock(lock, *final, func(stamp *os.File) error {
 		info, err := stamp.Stat()
@@ -64,7 +66,7 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 		if !*final && info.Size() > 0 && age >= 0 && age < time.Minute {
 			return nil
 		}
-		_, st, err := openStore(home)
+		cfg, st, err := openStore(home)
 		if err != nil {
 			return err
 		}
@@ -77,6 +79,11 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 			return errors.New(result.Errors[0])
 		}
 		enrich = *id != ""
+		if enrich && auto {
+			if err := judge.MarkAutoTurns(st, *id, judge.AutoScope(cfg.Judge), *final); err != nil {
+				return err
+			}
+		}
 		_, err = stamp.WriteAt([]byte{1}, 0)
 		return err
 	})
@@ -86,8 +93,8 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 	_, err = withRefreshLock(lock+".enrich", *final, func(_ *os.File) error {
 		session := []string{"--session", *id}
 		embedErr := cmdEmbed(session, home, false, out)
-		if os.Getenv("MEM_AUTO_JUDGE") == "1" {
-			return errors.Join(embedErr, cmdJudge(session, home, false, out, !*final))
+		if auto {
+			return errors.Join(embedErr, cmdJudge(nil, home, false, out, true))
 		}
 		return embedErr
 	})

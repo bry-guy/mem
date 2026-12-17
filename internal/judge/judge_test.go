@@ -3,9 +3,11 @@ package judge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/bry-guy/mem/internal/store"
 )
@@ -54,6 +56,56 @@ func TestOpenAIJudgeAndRunOverStore(t *testing.T) {
 	js, err := st.GetTurnJudgments("s1:1")
 	if err != nil || len(js) != len(Signals) {
 		t.Fatalf("expected %d judgments, got %d err=%v", len(Signals), len(js), err)
+	}
+}
+
+func TestAutomaticWindowAndPendingLimit(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sess := store.Session{SessionID: "s1", Harness: "pi"}
+	now := time.Now().UTC()
+	turns := make([]store.Turn, autoLimit+3)
+	for i := range turns {
+		turns[i] = store.Turn{SessionID: sess.SessionID, TurnID: fmt.Sprintf("turn-%03d", i),
+			Seq: i + 1, Role: "user", Timestamp: now.Format(time.RFC3339), ProseText: "A decision."}
+	}
+	turns[0].Timestamp = now.Add(-2 * autoWindow).Format(time.RFC3339)
+	refresh := func() {
+		t.Helper()
+		if err := st.UpsertSessionAndTurns(sess, turns); err != nil {
+			t.Fatal(err)
+		}
+		if err := MarkAutoTurns(st, sess.SessionID, "local", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	if _, err := st.DB.Exec("UPDATE auto_judge_scope SET eligible_at = ? WHERE turn_id = ?", now.Add(-time.Hour).Unix(), turns[1].TurnID); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	var firstSeen int64
+	if err := st.DB.QueryRow("SELECT eligible_at FROM auto_judge_scope WHERE turn_id = ?", turns[1].TurnID).Scan(&firstSeen); err != nil || firstSeen != now.Add(-time.Hour).Unix() {
+		t.Fatalf("refresh changed original eligibility: %d, %v", firstSeen, err)
+	}
+	if _, err := st.DB.Exec("UPDATE auto_judge_scope SET eligible_at = 0 WHERE turn_id = ?", turns[1].TurnID); err != nil {
+		t.Fatal(err)
+	}
+	j := &HeuristicJudge{Model: "local"}
+	for _, want := range []int{autoLimit, 1, 0} {
+		res, err := RunOverStore(context.Background(), st, j, RunOptions{AutoScope: "local", ProseOnly: true})
+		if err != nil || res.TurnsJudged != want {
+			t.Fatalf("want %d pending turns judged; got %+v, %v", want, res, err)
+		}
+	}
+	for _, turn := range turns[:2] {
+		res, err := RunOverStore(context.Background(), st, j, RunOptions{TurnID: turn.TurnID})
+		if err != nil || res.TurnsJudged != 1 {
+			t.Fatalf("expected manual-only backfill for %s; got %+v, %v", turn.TurnID, res, err)
+		}
 	}
 }
 

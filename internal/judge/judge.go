@@ -474,14 +474,14 @@ func (j *HeuristicJudge) JudgeTurn(_ context.Context, in TurnInput) (*Result, er
 
 // JudgeStore runs the judge over matching unjudged turns, appending to judgments.jsonl and mem.db.
 type RunOptions struct {
-	DeferToolTail bool
-	SessionID     string
-	TurnID        string
-	SinceISO      string
-	Limit         int
-	Force         bool
-	ProseOnly     bool // skip pure tool-call hops that have empty prose and exit_code 0/nil
-	Concurrency   int  // parallel judge requests (default 4)
+	AutoScope   string
+	SessionID   string
+	TurnID      string
+	SinceISO    string
+	Limit       int
+	Force       bool
+	ProseOnly   bool // skip pure tool-call hops that have empty prose and exit_code 0/nil
+	Concurrency int  // parallel judge requests (default 4)
 }
 
 type RunResult struct {
@@ -503,6 +503,35 @@ func BuildTurnInput(st *store.Store, t store.Turn) TurnInput {
 	return TurnInput{Turn: t, PrevSnippet: prevSnippet}
 }
 
+const (
+	autoWindow = 24 * time.Hour
+	autoLimit  = 64
+)
+
+func AutoScope(cfg config.JudgeConfig) string {
+	destination := strings.Join([]string{cfg.Provider, cfg.BaseURL, cfg.Model, string(cfg.OpenRouterProvider)}, "\x00")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(destination)))
+}
+
+func MarkAutoTurns(st *store.Store, session, scope string, final bool) error {
+	now := time.Now()
+	cutoff := now.Add(-autoWindow).Unix()
+	if _, err := st.DB.Exec("DELETE FROM auto_judge_scope WHERE eligible_at < ?", cutoff); err != nil {
+		return err
+	}
+	// Transcript refresh replaces every turn, so bind eligibility to stable IDs, not rowids.
+	_, err := st.DB.Exec(`
+		INSERT INTO auto_judge_scope (turn_id, session_id, destination, eligible_at)
+		SELECT turn_id, session_id, ?, ? FROM turns
+		WHERE session_id = ? AND unixepoch(ts) BETWEEN ? AND ?
+		AND (prose_text != '' OR last_exit_code != 0)
+		AND (? OR NOT (role = 'assistant' AND tools_json != '[]'
+			AND seq = (SELECT MAX(seq) FROM turns WHERE session_id = ?)))
+		ON CONFLICT(turn_id) DO NOTHING`,
+		scope, now.Unix(), session, cutoff, now.Unix(), final, session)
+	return err
+}
+
 func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions) (*RunResult, error) {
 	modelID := j.ModelID()
 	schemaHash := SchemaHash()
@@ -520,10 +549,13 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 	if opts.SessionID != "" {
 		q += ` AND session_id = ?`
 		args = append(args, opts.SessionID)
-		if opts.DeferToolTail {
-			q += ` AND NOT (role = 'assistant' AND tools_json != '[]' AND seq = (SELECT MAX(seq) FROM turns WHERE session_id = ?))`
-			args = append(args, opts.SessionID)
-		}
+	}
+	if opts.AutoScope != "" {
+		q += ` AND (session_id, turn_id) IN (SELECT session_id, turn_id FROM auto_judge_scope WHERE destination = ? AND eligible_at >= ?)
+			AND (SELECT COUNT(*) FROM judgments j WHERE j.turn_id = turns.turn_id
+				AND j.model = ? AND j.schema_hash = ?) < ?`
+		args = append(args, opts.AutoScope, time.Now().Add(-autoWindow).Unix(), modelID, schemaHash, len(Signals))
+		opts.Limit = autoLimit
 	}
 	if opts.SinceISO != "" {
 		q += ` AND ts >= ?`
@@ -545,16 +577,21 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 	var turnIDs []string
 	for rows.Next() {
 		var tid string
-		if rows.Scan(&tid) == nil {
-			turnIDs = append(turnIDs, tid)
+		if err := rows.Scan(&tid); err != nil {
+			_ = rows.Close()
+			return nil, err
 		}
+		turnIDs = append(turnIDs, tid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	_ = rows.Close()
 
 	res := &RunResult{Model: modelID, SchemaHash: schemaHash}
 	var pending []TurnInput
 	for _, tid := range turnIDs {
-		if !opts.Force {
+		if !opts.Force && opts.AutoScope == "" {
 			var cnt int
 			_ = st.DB.QueryRow(`SELECT COUNT(*) FROM judgments WHERE turn_id = ? AND model = ? AND schema_hash = ?`, tid, modelID, schemaHash).Scan(&cnt)
 			if cnt >= len(Signals) {
