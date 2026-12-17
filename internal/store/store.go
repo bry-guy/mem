@@ -280,6 +280,13 @@ func (s *Store) migrate() error {
 			created_at TEXT NOT NULL,
 			PRIMARY KEY(content_hash, model_id)
 		);`,
+		`CREATE TABLE IF NOT EXISTS auto_judge_scope (
+			turn_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+			destination TEXT NOT NULL,
+			eligible_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_auto_judge_recent ON auto_judge_scope(eligible_at, destination);`,
 		`CREATE TABLE IF NOT EXISTS judgments (
 			turn_id TEXT NOT NULL,
 			session_id TEXT NOT NULL DEFAULT '',
