@@ -267,3 +267,6 @@ func (c *Config) GoldenTurnsPath() string  { return filepath.Join(c.EvalDir(), "
 func (c *Config) GoldenQueriesPath() string {
 	return filepath.Join(c.EvalDir(), "golden_queries.jsonl")
 }
+func (c *Config) EvalRunsPath() string {
+	return filepath.Join(c.EvalDir(), "eval_runs.jsonl")
+}

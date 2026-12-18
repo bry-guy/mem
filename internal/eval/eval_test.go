@@ -165,3 +165,38 @@ func TestFairMultiModelIsolationAndCompare(t *testing.T) {
 		t.Fatalf("LoadSavedRuns: len=%d err=%v", len(saved), err)
 	}
 }
+
+func TestEvalRunsJSONLPersistenceAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logPath := filepath.Join(dir, "eval", "eval_runs.jsonl")
+	r1 := &EvalReport{RunID: "eval-1", Label: "run-1", RanAt: "2026-12-16T10:00:00Z", Machine: "mbp-personal", JudgeModel: "gemini-decision-2"}
+	r2 := &EvalReport{RunID: "eval-2", Label: "run-2", RanAt: "2026-12-16T11:00:00Z", Machine: "mbp-work", JudgeModel: "baseten/mammoth-1"}
+
+	if err := SaveRunWithLog(st, logPath, r1); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJSONL(logPath, r2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Merge from both SQLite and eval_runs.jsonl, deduping r1 and picking up r2 from the log alone.
+	merged, err := LoadSavedRunsWithLog(st, logPath, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged runs, got %d", len(merged))
+	}
+	if merged[0].RunID != "eval-2" || merged[0].Machine != "mbp-work" {
+		t.Fatalf("expected newest run eval-2 first with machine mbp-work, got %+v", merged[0])
+	}
+	if merged[1].RunID != "eval-1" || merged[1].Machine != "mbp-personal" {
+		t.Fatalf("expected eval-1 second, got %+v", merged[1])
+	}
+}

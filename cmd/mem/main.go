@@ -929,7 +929,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 			rep.Label = fmt.Sprintf("%s + %s", rep.JudgeModel, rep.EmbedModel)
 		}
 		if !*noSave {
-			_ = eval.SaveRun(st, rep)
+			_ = eval.SaveRunWithLog(st, cfg.EvalRunsPath(), rep)
 		}
 		if *asJSON {
 			return writeJSON(out, rep)
@@ -966,7 +966,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 		return nil
 
 	case "compare":
-		runs, err := eval.LoadSavedRuns(st, *limit)
+		runs, err := eval.LoadSavedRunsWithLog(st, cfg.EvalRunsPath(), *limit)
 		if err != nil {
 			return err
 		}
@@ -977,8 +977,8 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 			fmt.Fprintln(out, "No saved eval runs yet. Run `mem eval run --label <name>` across two setups first.")
 			return nil
 		}
-		fmt.Fprintf(out, "%-24s %-18s %-20s %7s %7s %7s %7s %8s %8s %6s %s\n",
-			"LABEL", "JUDGE", "EMBED", "BRIER", "HOLD", "REC@5", "MRR", "STALE", "ABST", "TOK/Q", "DATA-HASH")
+		fmt.Fprintf(out, "%-16s %-14s %-22s %-18s %-18s %7s %7s %7s %7s %8s %8s %s\n",
+			"DATE", "MACHINE", "LABEL", "JUDGE", "EMBED", "BRIER", "HOLD", "REC@5", "MRR", "STALE", "ABST", "DATA-HASH")
 		refTurns, refQueries := runs[0].GoldenTurnsHash, runs[0].GoldenQueriesHash
 		hashMismatch := false
 		for _, r := range runs {
@@ -995,9 +995,17 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 			if r.GoldenTurnsHash != refTurns || r.GoldenQueriesHash != refQueries {
 				hashMismatch = true
 			}
-			fmt.Fprintf(out, "%-24s %-18s %-20s %7.4f %7.4f %7.4f %7.4f %8.4f %8.4f %6.1f %s/%s\n",
-				short(r.Label, 24), short(r.JudgeModel, 18), short(r.EmbedModel, 20),
-				brier, hold, full.RecallAt5, full.MRR, full.StaleLeakRate, full.AbstentionFPR, full.AvgTokensInjected,
+			dateStr := r.RanAt
+			if ts, err := time.Parse(time.RFC3339, r.RanAt); err == nil {
+				dateStr = ts.Local().Format("2006-01-02 15:04")
+			}
+			mach := r.Machine
+			if mach == "" {
+				mach = "-"
+			}
+			fmt.Fprintf(out, "%-16s %-14s %-22s %-18s %-18s %7.4f %7.4f %7.4f %7.4f %8.4f %8.4f %s/%s\n",
+				dateStr, short(mach, 14), short(r.Label, 22), short(r.JudgeModel, 18), short(r.EmbedModel, 18),
+				brier, hold, full.RecallAt5, full.MRR, full.StaleLeakRate, full.AbstentionFPR,
 				short(r.GoldenTurnsHash, 6), short(r.GoldenQueriesHash, 6))
 		}
 		if hashMismatch {

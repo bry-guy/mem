@@ -82,6 +82,7 @@ type EvalReport struct {
 	RunID             string                `json:"run_id"`
 	Label             string                `json:"label,omitempty"`
 	RanAt             string                `json:"ran_at"`
+	Machine           string                `json:"machine,omitempty"`
 	DurationMs        int64                 `json:"duration_ms"`
 	JudgeModel        string                `json:"judge_model,omitempty"`
 	JudgeSchemaHash   string                `json:"judge_schema_hash,omitempty"`
@@ -158,9 +159,12 @@ func LoadGoldenQueries(path string) ([]GoldenQuery, error) {
 // hydrates turns_vec for emb.ModelID() from vec_cache before running retrieval ablations.
 func Run(ctx context.Context, st *store.Store, j judge.Judge, emb embed.Embedder, turnsPath, queriesPath string, abstentionMinScore float64) (*EvalReport, error) {
 	start := time.Now()
+	host, _ := os.Hostname()
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".local")
 	rep := &EvalReport{
 		RunID:             fmt.Sprintf("eval-%d", start.UTC().UnixNano()),
 		RanAt:             start.UTC().Format(time.RFC3339),
+		Machine:           host,
 		JudgeSchemaHash:   judge.SchemaHash(),
 		GoldenTurnsHash:   fileHash(turnsPath),
 		GoldenQueriesHash: fileHash(queriesPath),
@@ -229,17 +233,88 @@ func SaveRun(st *store.Store, rep *EvalReport) error {
 	})
 }
 
-func LoadSavedRuns(st *store.Store, limit int) ([]EvalReport, error) {
-	recs, err := st.ListEvalRuns(limit)
+// SaveRunWithLog persists an EvalReport into both mem.db and an append-only eval_runs.jsonl log.
+func SaveRunWithLog(st *store.Store, logPath string, rep *EvalReport) error {
+	if err := SaveRun(st, rep); err != nil {
+		return err
+	}
+	if logPath != "" {
+		return appendJSONL(logPath, rep)
+	}
+	return nil
+}
+
+// LoadEvalRunsFromLog reads EvalReport records from an append-only eval_runs.jsonl file.
+func LoadEvalRunsFromLog(path string) ([]EvalReport, error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	var out []EvalReport
-	for _, r := range recs {
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
 		var rep EvalReport
-		if err := json.Unmarshal([]byte(r.ReportJSON), &rep); err == nil {
+		if err := json.Unmarshal([]byte(line), &rep); err == nil && rep.RunID != "" {
 			out = append(out, rep)
 		}
+	}
+	return out, sc.Err()
+}
+
+func LoadSavedRuns(st *store.Store, limit int) ([]EvalReport, error) {
+	return LoadSavedRunsWithLog(st, "", limit)
+}
+
+// LoadSavedRunsWithLog merges saved eval runs from mem.db and eval_runs.jsonl, deduped by RunID (newest first).
+func LoadSavedRunsWithLog(st *store.Store, logPath string, limit int) ([]EvalReport, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	byID := make(map[string]EvalReport)
+	if st != nil {
+		recs, err := st.ListEvalRuns(limit * 4)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range recs {
+			var rep EvalReport
+			if err := json.Unmarshal([]byte(r.ReportJSON), &rep); err == nil && rep.RunID != "" {
+				byID[rep.RunID] = rep
+			}
+		}
+	}
+	if logPath != "" {
+		logRuns, err := LoadEvalRunsFromLog(logPath)
+		if err != nil {
+			return nil, err
+		}
+		for _, rep := range logRuns {
+			if _, exists := byID[rep.RunID]; !exists {
+				byID[rep.RunID] = rep
+			}
+		}
+	}
+	out := make([]EvalReport, 0, len(byID))
+	for _, rep := range byID {
+		out = append(out, rep)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RanAt != out[j].RanAt {
+			return out[i].RanAt > out[j].RanAt
+		}
+		return out[i].RunID > out[j].RunID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
