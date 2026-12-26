@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/embed"
@@ -30,6 +31,7 @@ type Options struct {
 	Limit           int
 	MinScore        float64 // abstention threshold (used by auto-radar / eval)
 	Embedder        embed.Embedder
+	EmbedTimeout    time.Duration        // optional: give up on the query embedding after this long and use word search alone
 	JudgeModel      string               // optional: isolate judgments to one model for fair A/B eval comparisons
 	JudgeSchema     string               // optional: pin judgment schema (e.g. "2.0.0", "1.0.0", or exact schema_hash); empty = auto
 	PreferredSchema string               // optional: preferred active schema_hash in auto mode before falling back to latest
@@ -137,7 +139,13 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 	if (mode == ModeHybrid || mode == ModeFull) && opts.Embedder != nil && st.HasVecTable() && strings.TrimSpace(opts.Query) != "" {
 		qProse := prose.Strip(opts.Query)
 		if qProse != "" {
-			vecs, err := opts.Embedder.Embed(ctx, []string{qProse})
+			embedCtx := ctx
+			if opts.EmbedTimeout > 0 {
+				var cancel context.CancelFunc
+				embedCtx, cancel = context.WithTimeout(ctx, opts.EmbedTimeout)
+				defer cancel()
+			}
+			vecs, err := opts.Embedder.Embed(embedCtx, []string{qProse})
 			if err == nil && len(vecs) == 1 && len(vecs[0]) > 0 {
 				qBlob := store.PackFloat32s(vecs[0])
 				// Rows are chunks of turns (store.ChunkID); a turn ranks by its nearest chunk. Twice the pool leaves room

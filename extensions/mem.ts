@@ -216,20 +216,26 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.on("session_start", () => {
+		// Fetch other machines' history in the background; exits at once when sync is not configured.
+		const child = spawn(resolveMemBin(), ["sync", "pull", "--timeout", "2m"], { detached: true, stdio: "ignore" });
+		child.on("error", () => {});
+		child.unref();
+	});
 	pi.on("turn_end", (_event, ctx) => refreshSession(ctx));
 	pi.on("agent_settled", (_event, ctx) => refreshSession(ctx, true));
 
-	// Phase 3 Auto-Radar: on by default (opt-out via MEM_RADAR=0 or radar.enabled=false), strictly non-blocking (250ms cap), silent below abstention threshold.
+	// Phase 3 Auto-Radar: on by default (opt-out via MEM_RADAR=0 or radar.enabled=false), capped at 1s, silent below abstention threshold.
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (process.env.MEM_RADAR === "0" || process.env.MEM_RADAR === "false") return;
 		if (event.messageType !== "user" || !event.prompt || event.prompt.trim().length < 12) return;
 		const meta = getSessionMeta(ctx);
-		const args = ["radar", "--timeout", "250ms"];
+		const args = ["radar", "--timeout", "1s"];
 		if (meta.repo) args.push("--repo", meta.repo);
 		if (meta.sessionId) args.push("--exclude-session", meta.sessionId);
 		args.push(event.prompt.slice(0, 400));
 		try {
-			const { stdout } = await runMem(args, { cwd: ctx.cwd, timeoutMs: 250 });
+			const { stdout } = await runMem(args, { cwd: ctx.cwd, timeoutMs: 1000 });
 			const lines = stdout.trim();
 			if (!lines) return;
 			return {

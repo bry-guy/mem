@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +18,7 @@ type Config struct {
 	Judge     JudgeConfig    `json:"judge"`
 	Embedder  EmbedderConfig `json:"embedder"`
 	Radar     RadarConfig    `json:"radar"`
+	Sync      SyncConfig     `json:"sync,omitzero"`
 }
 
 const (
@@ -69,6 +72,58 @@ type RadarConfig struct {
 	Enabled   bool    `json:"enabled"`
 	Threshold float64 `json:"threshold"`
 	Limit     int     `json:"limit"`
+	// EmbedTimeoutMS bounds the query embedding, which may be a remote call; past it radar uses word search alone.
+	EmbedTimeoutMS int `json:"embed_timeout_ms,omitempty"`
+}
+
+// SyncConfig turns on `mem sync`. Sync is off unless host, endpoint and default_bucket are all set.
+type SyncConfig struct {
+	Host     string `json:"host,omitempty"`     // this machine's name, the prefix it writes under (e.g. "mac")
+	Endpoint string `json:"endpoint,omitempty"` // S3-compatible server URL
+	Region   string `json:"region,omitempty"`
+	// DefaultBucket gets every session whose repo is not in Repos, so an unlisted repo is never shared by accident.
+	DefaultBucket string            `json:"default_bucket,omitempty"`
+	Repos         map[string]string `json:"repos,omitempty"` // repo name -> bucket
+	Pull          []string          `json:"pull,omitempty"`  // extra buckets to read only
+
+	// CredentialsFile holds {"access_key_id": ..., "secret_access_key": ...}, so hooks work without a login shell's
+	// environment. MEM_S3_ACCESS_KEY_ID and MEM_S3_SECRET_ACCESS_KEY win when both are set.
+	CredentialsFile string `json:"credentials_file,omitempty"`
+}
+
+// Credentials returns the S3 access key and secret.
+func (c SyncConfig) Credentials() (id, secret string, err error) {
+	id, secret = os.Getenv("MEM_S3_ACCESS_KEY_ID"), os.Getenv("MEM_S3_SECRET_ACCESS_KEY")
+	if id != "" && secret != "" {
+		return id, secret, nil
+	}
+	if c.CredentialsFile == "" {
+		return "", "", errors.New("sync has no credentials: set sync.credentials_file or MEM_S3_ACCESS_KEY_ID and MEM_S3_SECRET_ACCESS_KEY")
+	}
+	path := c.CredentialsFile
+	if rest, ok := strings.CutPrefix(path, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", err
+		}
+		path = filepath.Join(home, rest)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("sync credentials: %w", err)
+	}
+	var f struct {
+		ID     string `json:"access_key_id"`
+		Secret string `json:"secret_access_key"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil || f.ID == "" || f.Secret == "" {
+		return "", "", fmt.Errorf("sync credentials: %s must hold access_key_id and secret_access_key", path)
+	}
+	return f.ID, f.Secret, nil
+}
+
+func (c SyncConfig) Enabled() bool {
+	return c.Host != "" && c.Endpoint != "" && c.DefaultBucket != ""
 }
 
 func DefaultHome() string {
@@ -108,7 +163,10 @@ func Load(homeOverride string) (*Config, error) {
 			Enabled:   true,
 			Threshold: 0.025,
 			Limit:     5,
+
+			EmbedTimeoutMS: 700,
 		},
+		Sync: SyncConfig{Region: "garage"},
 	}
 
 	cfgPath := filepath.Join(home, "config.json")

@@ -90,6 +90,8 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 	if err != nil || !enrich {
 		return err
 	}
+	// Share even when embedding or judging failed; the turn is sent again once they succeed.
+	defer syncAfterRefresh(home, *final)
 	_, err = withRefreshLock(lock+".enrich", *final, func(_ *os.File) error {
 		session := []string{"--session", *id}
 		embedErr := cmdEmbed(session, home, false, out)

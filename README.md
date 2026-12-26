@@ -71,7 +71,7 @@ mise run install   # installs `mem` into GOBIN
 
 ### 2. Local Embeddings (`llama.cpp`) + Deterministic Judge (OpenRouter `Mammoth-1`)
 
-The sweet spot on a laptop is **local embeddings** (for sub-30 ms `before_agent_start` auto-radar) paired with a **hosted deterministic decision model** like `baseten/mammoth-1` or `typesafe/jev-1.14` on OpenRouter (~$0.10 / 1M input tokens, $0 output — a few dollars a *year* for solo dev volume):
+The sweet spot on a laptop is **local embeddings** (sub-30 ms per query; a hosted embedder adds its round trip to auto-radar, up to `radar.embed_timeout_ms`, default 700) paired with a **hosted deterministic decision model** like `baseten/mammoth-1` or `typesafe/jev-1.14` on OpenRouter (~$0.10 / 1M input tokens, $0 output — a few dollars a *year* for solo dev volume):
 
 ```bash
 # Local embeddings via llama.cpp (~500 MB RAM, ~20 ms/query on Apple Silicon)
@@ -168,6 +168,33 @@ description = "mem briefing & ledger"
 ```
 
 ---
+
+### 5. Share Between Machines (Optional)
+
+Every machine keeps its own `mem.db`. `mem sync` exchanges turns, scores, vectors and Manifests as immutable files in S3-compatible buckets, so a turn is judged and embedded once. Sync is off until `config.json` has a `sync` block:
+
+```json
+"sync": {
+  "host": "laptop",
+  "endpoint": "https://s3.example.net",
+  "region": "garage",
+  "default_bucket": "mem-personal",
+  "repos": { "infra": "mem-shared" },
+  "credentials_file": "~/.config/mem/s3.json"
+}
+```
+
+- **Buckets are the access boundary.** A session goes to its repo's bucket in `repos`, otherwise to `default_bucket`, and stays there. Give each machine a key for only the buckets it may read.
+- `credentials_file` holds `{"access_key_id": "...", "secret_access_key": "..."}`. `MEM_S3_ACCESS_KEY_ID` and `MEM_S3_SECRET_ACCESS_KEY` override it.
+- Every machine must use the same embedding model; vectors from another model are ignored.
+- Text shaped like a credential (private keys, provider tokens, `password=...`) is replaced with `[redacted]` before upload. This is a safety net, not a guarantee: anything typed into a session can reach every machine with that bucket's key.
+
+```bash
+mem sync push --dry-run   # sessions and turns per bucket, without contacting the server
+mem sync                  # push and pull; the hooks do this after each turn
+mem sync status
+mem sync pull --restore   # rebuild this machine's history on a new disk
+```
 
 ## Measuring What Actually Matters
 
