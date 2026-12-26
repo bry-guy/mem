@@ -42,6 +42,7 @@ type Session struct {
 	SourcePath      string `json:"source_path"`
 	SourceMtime     int64  `json:"source_mtime"`
 	SourceSize      int64  `json:"source_size"`
+	Origin          string `json:"origin,omitempty"` // host the session was synced from; "" = this machine
 }
 
 type ToolSummary struct {
@@ -354,7 +355,7 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate (%s): %w", stmt[:min(48, len(stmt))], err)
 		}
 	}
-	return nil
+	return s.migrateSync()
 }
 
 func (s *Store) GetMeta(key string) (string, bool, error) {
@@ -433,6 +434,8 @@ func (s *Store) ResetDerived() error {
 		`DELETE FROM manifests;`,
 		`DELETE FROM turns;`,
 		`DELETE FROM sessions;`,
+		// Synced rows are gone too, so forget what was applied; the next pull downloads them again.
+		`DELETE FROM sync_applied;`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.Exec(stmt); err != nil {
@@ -481,7 +484,8 @@ func (s *Store) UpsertSessionAndTurns(sess Session, turns []Turn) error {
 			updated_at=excluded.updated_at,
 			source_path=excluded.source_path,
 			source_mtime=excluded.source_mtime,
-			source_size=excluded.source_size
+			source_size=excluded.source_size,
+			origin=''
 	`, sess.SessionID, sess.Harness, parent, sess.Repo, sess.Cwd, sess.Branch, sess.Worktree, sess.StartedAt, sess.UpdatedAt, sess.SourcePath, sess.SourceMtime, sess.SourceSize)
 	if err != nil {
 		return fmt.Errorf("upsert session: %w", err)
@@ -490,12 +494,13 @@ func (s *Store) UpsertSessionAndTurns(sess Session, turns []Turn) error {
 	if _, err := tx.Exec(`DELETE FROM turns_fts WHERE session_id = ?`, sess.SessionID); err != nil {
 		return fmt.Errorf("delete fts: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM turns WHERE session_id = ?`, sess.SessionID); err != nil {
+	// A session handed over from another machine may hold synced turns this transcript lacks: keep those.
+	if _, err := tx.Exec(`DELETE FROM turns WHERE session_id = ? AND origin = ''`, sess.SessionID); err != nil {
 		return fmt.Errorf("delete turns: %w", err)
 	}
 
 	turnStmt, err := tx.Prepare(`
-		INSERT INTO turns(turn_id, session_id, seq, parent_turn_id, role, ts, text, prose_text, prose_hash, touched_files_json, tools_json, last_exit_code, token_est, repo, branch, worktree)
+		INSERT OR REPLACE INTO turns(turn_id, session_id, seq, parent_turn_id, role, ts, text, prose_text, prose_hash, touched_files_json, tools_json, last_exit_code, token_est, repo, branch, worktree)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
@@ -539,6 +544,10 @@ func (s *Store) UpsertSessionAndTurns(sess Session, turns []Turn) error {
 		if _, err := ftsStmt.Exec(t.TurnID, t.SessionID, t.Repo, t.Text, strings.Join(files, " ")); err != nil {
 			return fmt.Errorf("insert fts %s: %w", t.TurnID, err)
 		}
+	}
+	if _, err := tx.Exec(`INSERT INTO turns_fts(turn_id, session_id, repo, text, touched_files)
+		SELECT turn_id, session_id, repo, text, touched_files_json FROM turns WHERE session_id = ? AND origin != ''`, sess.SessionID); err != nil {
+		return fmt.Errorf("reindex synced turns: %w", err)
 	}
 
 	return tx.Commit()

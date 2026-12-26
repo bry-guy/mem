@@ -523,7 +523,7 @@ func MarkAutoTurns(st *store.Store, session, scope string, final bool) error {
 	_, err := st.DB.Exec(`
 		INSERT INTO auto_judge_scope (turn_id, session_id, destination, eligible_at)
 		SELECT turn_id, session_id, ?, ? FROM turns
-		WHERE session_id = ? AND unixepoch(ts) BETWEEN ? AND ?
+		WHERE session_id = ? AND origin = '' AND unixepoch(ts) BETWEEN ? AND ?
 		AND (prose_text != '' OR last_exit_code != 0)
 		AND (? OR NOT (role = 'assistant' AND tools_json != '[]'
 			AND seq = (SELECT MAX(seq) FROM turns WHERE session_id = ?)))
@@ -540,7 +540,8 @@ func RunOverStore(ctx context.Context, st *store.Store, j Judge, opts RunOptions
 		workers = 4
 	}
 
-	q := `SELECT turn_id FROM turns WHERE 1=1`
+	// Turns synced from another machine were judged there.
+	q := `SELECT turn_id FROM turns WHERE origin = ''`
 	var args []any
 	if opts.TurnID != "" {
 		q += ` AND turn_id = ?`

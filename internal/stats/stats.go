@@ -113,7 +113,7 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 	}
 
 	// Query turns within window.
-	q := `SELECT turn_id, session_id, seq, role, ts, token_est, repo FROM turns WHERE ts >= ?`
+	q := `SELECT turn_id, session_id, seq, role, ts, token_est, repo FROM turns WHERE origin = '' AND ts >= ?`
 	args := []any{sinceISO}
 	if opts.Repo != "" {
 		q += ` AND repo = ?`

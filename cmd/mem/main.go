@@ -95,6 +95,8 @@ func run(args []string, stdin io.Reader, stdout, _ io.Writer) error {
 		return cmdReplay(rest, globalHome, globalJSON, stdout)
 	case "ui":
 		return cmdUI(rest, globalHome)
+	case "sync":
+		return cmdSync(rest, globalHome, globalJSON, stdout)
 	case "rebuild":
 		return cmdRebuild(rest, globalHome, globalJSON, stdout)
 	default:
@@ -183,6 +185,7 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		return err
 	}
 	defer st.Close()
+	pullForRead(cfg, st)
 
 	sessionID := ""
 	if !*active && fs.NArg() > 0 {
@@ -297,6 +300,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 		return err
 	}
 	defer st.Close()
+	pullForRead(cfg, st)
 
 	var emb embed.Embedder
 	if st.HasVecTable() && *modeStr != string(search.ModeFTS) {
@@ -418,6 +422,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		Limit:           lim,
 		MinScore:        thresh,
 		Embedder:        emb,
+		EmbedTimeout:    time.Duration(cfg.Radar.EmbedTimeoutMS) * time.Millisecond,
 		JudgeSchema:     schemaSel,
 		PreferredSchema: judge.SchemaHash(),
 		ThresholdFor:    cfg.Judge.ThresholdFor,
@@ -1199,6 +1204,7 @@ func cmdUI(args []string, globalHome string) error {
 		return err
 	}
 	defer st.Close()
+	pullForRead(cfg, st)
 	schemaSel := *schema
 	if schemaSel == "" {
 		schemaSel = cfg.Judge.Schema
@@ -1313,6 +1319,7 @@ Commands:
   eval     Run Layer 1/2 local CI (<30s), compare saved runs, or bootstrap golden sets
   replay   Layer 3 pinned historical commit replay (amnesiac vs temporally seeded mem.db)
   ui       Launch unified Herdr-ready Briefing & Judgment TUI
+  sync     Share the Ledger with other machines through S3-compatible buckets (push, pull, status)
   rebuild  Rebuild mem.db from immutable logs while preserving vec_cache & telemetry
 `)
 }

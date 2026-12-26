@@ -231,7 +231,8 @@ func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOp
 	}
 	modelID := emb.ModelID()
 
-	q := `SELECT turn_id, text FROM turns WHERE prose_hash != ''`
+	// Synced turns arrive with their vectors; only this machine's own turns are embedded here.
+	q := `SELECT turn_id, text FROM turns WHERE prose_hash != '' AND origin = ''`
 	var args []any
 	if opts.SessionID != "" {
 		q += ` AND session_id = ?`

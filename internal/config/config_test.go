@@ -87,3 +87,24 @@ func TestJudgeThresholdsGlobalAndPerQuestion(t *testing.T) {
 		t.Fatalf("expected MEM_JUDGE_SCHEMA=1.0.0, got %q", cfg.Judge.Schema)
 	}
 }
+
+func TestSyncCredentials(t *testing.T) {
+	t.Setenv("MEM_S3_ACCESS_KEY_ID", "")
+	t.Setenv("MEM_S3_SECRET_ACCESS_KEY", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "s3.json"), []byte(`{"access_key_id":"GK1","secret_access_key":"s"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if id, secret, err := (SyncConfig{CredentialsFile: "~/s3.json"}).Credentials(); err != nil || id != "GK1" || secret != "s" {
+		t.Fatalf("from file: %q %q %v", id, secret, err)
+	}
+	if _, _, err := (SyncConfig{}).Credentials(); err == nil {
+		t.Fatal("no credentials was not an error")
+	}
+	t.Setenv("MEM_S3_ACCESS_KEY_ID", "GK2")
+	t.Setenv("MEM_S3_SECRET_ACCESS_KEY", "s2")
+	if id, _, _ := (SyncConfig{CredentialsFile: "~/s3.json"}).Credentials(); id != "GK2" {
+		t.Fatalf("environment did not win: %q", id)
+	}
+}
