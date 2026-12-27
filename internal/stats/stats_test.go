@@ -82,12 +82,12 @@ func TestComputeCountsOnlyWhatAHumanDid(t *testing.T) {
 	}
 	defer st.Close()
 
-	add := func(id, path string, turns ...[3]string) {
+	add := func(id, entry, path string, turns ...[3]string) {
 		t.Helper()
 		var out []store.Turn
 		for i, x := range turns {
 			out = append(out, store.Turn{
-				TurnID: fmt.Sprintf("%s:%d", id, i), SessionID: id, Seq: i, Role: x[0], Timestamp: x[1], Text: x[2], Repo: "app",
+				TurnID: fmt.Sprintf("%s:%s%d", id, entry, i), SessionID: id, Seq: i, Role: x[0], Timestamp: x[1], Text: x[2], Repo: "app",
 			})
 		}
 		sess := store.Session{SessionID: id, Harness: "pi", Repo: "app", StartedAt: turns[0][1], UpdatedAt: turns[0][1], SourcePath: path}
@@ -96,14 +96,16 @@ func TestComputeCountsOnlyWhatAHumanDid(t *testing.T) {
 		}
 	}
 	const before, in, after = "2026-11-10T00:00:00Z", "2026-11-20T00:00:00Z", "2026-12-20T00:00:00Z"
-	add("human", "/s/human.jsonl",
-		[3]string{"user", before, "kickoff"}, [3]string{"assistant", before, "ok"},
-		[3]string{"user", in, "steer"}, [3]string{"assistant", in, "ok"},
-		[3]string{"user", in, "last word"}, [3]string{"assistant", in, "done"},
-	)
-	add("sub", "/s/human/tasks/sub.jsonl", [3]string{"user", in, "explore"}, [3]string{"assistant", in, "found"})
-	add("role", "/s/role.jsonl", [3]string{"user", in, "You are running as role a/b for project c."}, [3]string{"assistant", in, "done"})
-	add("later", "/s/later.jsonl", [3]string{"user", after, "kickoff"})
+	human := [][3]string{
+		{"user", before, "kickoff"}, {"assistant", before, "ok"},
+		{"user", in, "steer"}, {"assistant", in, "ok"},
+		{"user", in, "last word"}, {"assistant", in, "done"},
+	}
+	add("human", "h", "/s/human.jsonl", human...)
+	add("human-copy", "h", "/s/human-copy.jsonl", human...)
+	add("sub", "s", "/s/human/tasks/sub.jsonl", [3]string{"user", in, "explore"}, [3]string{"assistant", in, "found"})
+	add("role", "r", "/s/role.jsonl", [3]string{"user", in, "You are running as role a/b for project c."}, [3]string{"assistant", in, "done"})
+	add("later", "l", "/s/later.jsonl", [3]string{"user", after, "kickoff"})
 	if err := st.UpsertGitMerges([]store.GitMerge{
 		{Repo: "app", BranchKind: "main", SHA: "same", Timestamp: in},
 		{Repo: "app-alias", BranchKind: "main", SHA: "same", Timestamp: in},

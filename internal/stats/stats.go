@@ -161,6 +161,7 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		repo      string
 	}
 	delegated := make(map[string]bool)
+	seenTurn := make(map[string]bool) // a copied session file keeps its entry ids and times
 	sessTurns := make(map[string][]turnLite)
 	for rows.Next() {
 		var tl turnLite
@@ -171,6 +172,11 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		if isDelegated {
 			delegated[tl.sessionID] = true
 		}
+		entry := tl.turnID[strings.LastIndex(tl.turnID, ":")+1:] + "|" + tl.ts
+		if seenTurn[entry] {
+			continue
+		}
+		seenTurn[entry] = true
 		sessTurns[tl.sessionID] = append(sessTurns[tl.sessionID], tl)
 	}
 	if err := rows.Err(); err != nil {
