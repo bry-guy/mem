@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -57,14 +58,71 @@ func TestComputeExportAndCompare(t *testing.T) {
 	if err := ExportJSON(rep, basePath); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate lower mid-flight intervention rate to verify negative rounding works.
+	// The baseline is recounted from the Ledger, so stale numbers in the file don't matter.
+	stale := *rep
+	stale.Overall.MidFlightInterventionRate = 99
+	if err := ExportJSON(&stale, basePath); err != nil {
+		t.Fatal(err)
+	}
 	rep2 := *rep
 	rep2.Overall.MidFlightInterventionRate = 0.25
-	cmp, err := Compare(&rep2, basePath)
+	cmp, err := Compare(st, &rep2, basePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cmp.DeltaMidFlightInterventionRate != -0.75 {
 		t.Fatalf("expected -0.75 delta, got %v", cmp.DeltaMidFlightInterventionRate)
+	}
+}
+
+func TestComputeCountsOnlyWhatAHumanDid(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	add := func(id, path string, turns ...[3]string) {
+		t.Helper()
+		var out []store.Turn
+		for i, x := range turns {
+			out = append(out, store.Turn{
+				TurnID: fmt.Sprintf("%s:%d", id, i), SessionID: id, Seq: i, Role: x[0], Timestamp: x[1], Text: x[2], Repo: "app",
+			})
+		}
+		sess := store.Session{SessionID: id, Harness: "pi", Repo: "app", StartedAt: turns[0][1], UpdatedAt: turns[0][1], SourcePath: path}
+		if err := st.UpsertSessionAndTurns(sess, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const before, in, after = "2026-11-10T00:00:00Z", "2026-11-20T00:00:00Z", "2026-12-20T00:00:00Z"
+	add("human", "/s/human.jsonl",
+		[3]string{"user", before, "kickoff"}, [3]string{"assistant", before, "ok"},
+		[3]string{"user", in, "steer"}, [3]string{"assistant", in, "ok"},
+		[3]string{"user", in, "last word"}, [3]string{"assistant", in, "done"},
+	)
+	add("sub", "/s/human/tasks/sub.jsonl", [3]string{"user", in, "explore"}, [3]string{"assistant", in, "found"})
+	add("role", "/s/role.jsonl", [3]string{"user", in, "You are running as role a/b for project c."}, [3]string{"assistant", in, "done"})
+	add("later", "/s/later.jsonl", [3]string{"user", after, "kickoff"})
+	if err := st.UpsertGitMerges([]store.GitMerge{
+		{Repo: "app", BranchKind: "main", SHA: "same", Timestamp: in},
+		{Repo: "app-alias", BranchKind: "main", SHA: "same", Timestamp: in},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Compute(st, Options{Since: "2026-11-15", Until: "2026-12-14"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := rep.Overall
+	if o.Sessions != 1 || o.HumanTurns != 2 || o.AgentTurns != 2 || o.MainMerges != 1 {
+		t.Errorf("want 1 session, 2 human turns, 2 agent turns and 1 merge, got %+v", o)
+	}
+	if o.DelegatedSessions != 2 || o.DelegatedAgentTurns != 2 {
+		t.Errorf("want the subagent and the role run counted as delegated, got %+v", o)
+	}
+	if o.MidFlightHumanTurns != 1 || o.BoundaryHumanTurns != 1 {
+		t.Errorf("want the session's last message counted as its end even with a reply after it, got %+v", o)
 	}
 }

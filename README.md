@@ -202,6 +202,7 @@ mem sync pull --restore   # rebuild this machine's history on a new disk
 
 - **Operational posture (`mem stats --compare baseline.json`):**
   - **Leverage Ratio:** `main` first-parent merges & agent turns ÷ total repo-wide human turns (with `demo` merges tracked alongside as a demo-to-ship yield diagnostic).
+    `--compare` recounts the baseline's dates from the Ledger, so both periods are counted the same way. Subagent and role-run prompts aren't human turns. Run `mem ingest` first to pick up new merges.
   - **Mid-Flight Intervention Rate:** Human turns between kickoff and end vs. boundary turns.
   - **Context-Warmup Tax:** User tokens spent in turns 1–2 and on judged `redirects_or_overrules` turns.
   - **Triage Latency & Hydration Rate:** Active `mem ui` seconds inspecting a Manifest, and `mem show` calls per agent turn.

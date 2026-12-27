@@ -644,18 +644,25 @@ func CollectGitMerges(repoDir, repoName string) []store.GitMerge {
 		return out
 	}
 
-	mainRef := ""
-	for _, cand := range []string{"main", "master"} {
-		if gitRefExists(repoDir, cand) {
-			mainRef = cand
-			break
+	// Work merged on GitHub reaches origin/main long before anyone updates the local branch, so read both.
+	refs := func(branch string) []string {
+		var found []string
+		for _, ref := range []string{branch, "origin/" + branch} {
+			if gitRefExists(repoDir, ref) {
+				found = append(found, ref)
+			}
 		}
+		return found
 	}
-	if mainRef != "" {
-		out = append(out, readFirstParentLog(repoDir, repoName, mainRef, "main")...)
+	mainRefs := refs("main")
+	if len(mainRefs) == 0 {
+		mainRefs = refs("master")
 	}
-	if gitRefExists(repoDir, "demo") {
-		out = append(out, readFirstParentLog(repoDir, repoName, "demo", "demo")...)
+	if len(mainRefs) > 0 {
+		out = append(out, readFirstParentLog(repoDir, repoName, "main", mainRefs...)...)
+	}
+	if demoRefs := refs("demo"); len(demoRefs) > 0 {
+		out = append(out, readFirstParentLog(repoDir, repoName, "demo", demoRefs...)...)
 	}
 	return out
 }
@@ -665,8 +672,9 @@ func gitRefExists(dir, ref string) bool {
 	return cmd.Run() == nil
 }
 
-func readFirstParentLog(dir, repoName, ref, kind string) []store.GitMerge {
-	cmd := exec.Command("git", "-C", dir, "log", "--first-parent", "-n", "500", "--format=%H\t%aI\t%s", ref)
+func readFirstParentLog(dir, repoName, kind string, refs ...string) []store.GitMerge {
+	args := append([]string{"-C", dir, "log", "--first-parent", "-n", "500", "--format=%H\t%cI\t%s"}, refs...)
+	cmd := exec.Command("git", args...)
 	raw, err := cmd.Output()
 	if err != nil {
 		return nil

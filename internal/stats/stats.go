@@ -16,14 +16,20 @@ import (
 
 type Options struct {
 	Since string // e.g. "30d", "7d", "2026-11-01"
+	Until string // same formats as Since; empty means now
 	Repo  string
 }
+
+// rolePrompt opens every session that another session started as a role run.
+const rolePrompt = "You are running as role "
 
 type BucketStats struct {
 	Key                       string  `json:"key"`
 	Sessions                  int     `json:"sessions"`
 	HumanTurns                int     `json:"human_turns"`
 	AgentTurns                int     `json:"agent_turns"`
+	DelegatedSessions         int     `json:"delegated_sessions"`
+	DelegatedAgentTurns       int     `json:"delegated_agent_turns"`
 	BoundaryHumanTurns        int     `json:"boundary_human_turns"`
 	MidFlightHumanTurns       int     `json:"mid_flight_human_turns"`
 	MidFlightInterventionRate float64 `json:"mid_flight_intervention_rate"`
@@ -44,6 +50,7 @@ type BucketStats struct {
 type Report struct {
 	GeneratedAt string        `json:"generated_at"`
 	Since       string        `json:"since"`
+	Until       string        `json:"until,omitempty"`
 	RepoFilter  string        `json:"repo_filter,omitempty"`
 	Overall     BucketStats   `json:"overall"`
 	ByRepo      []BucketStats `json:"by_repo"`
@@ -51,14 +58,16 @@ type Report struct {
 }
 
 type Comparison struct {
-	BaselineGeneratedAt            string  `json:"baseline_generated_at"`
-	CurrentGeneratedAt             string  `json:"current_generated_at"`
-	DeltaMergesPerHumanTurn        float64 `json:"delta_merges_per_human_turn"`
-	DeltaAgentTurnsPerHumanTurn    float64 `json:"delta_agent_turns_per_human_turn"`
-	DeltaMidFlightInterventionRate float64 `json:"delta_mid_flight_intervention_rate"`
-	DeltaWarmupTokensPerSession    float64 `json:"delta_warmup_tokens_per_session"`
-	DeltaTriageLatencySecAvg       float64 `json:"delta_triage_latency_sec_avg"`
-	DeltaHydrationRate             float64 `json:"delta_coordinator_hydration_rate"`
+	BaselineSince                  string      `json:"baseline_since"`
+	BaselineGeneratedAt            string      `json:"baseline_generated_at"`
+	CurrentSince                   string      `json:"current_since"`
+	CurrentGeneratedAt             string      `json:"current_generated_at"`
+	DeltaMergesPerHumanTurn        float64     `json:"delta_merges_per_human_turn"`
+	DeltaAgentTurnsPerHumanTurn    float64     `json:"delta_agent_turns_per_human_turn"`
+	DeltaMidFlightInterventionRate float64     `json:"delta_mid_flight_intervention_rate"`
+	DeltaWarmupTokensPerSession    float64     `json:"delta_warmup_tokens_per_session"`
+	DeltaTriageLatencySecAvg       float64     `json:"delta_triage_latency_sec_avg"`
+	DeltaHydrationRate             float64     `json:"delta_coordinator_hydration_rate"`
 	Baseline                       BucketStats `json:"baseline"`
 	Current                        BucketStats `json:"current"`
 }
@@ -95,12 +104,22 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		return nil, err
 	}
 	sinceISO := sinceTime.Format(time.RFC3339)
+	untilTime := time.Now().UTC()
+	if opts.Until != "" {
+		if untilTime, err = ParseSince(opts.Until); err != nil {
+			return nil, err
+		}
+	}
+	untilISO := untilTime.Format(time.RFC3339)
 
-	// Load judged redirect turn IDs (redirects_or_overrules >= 0.70).
+	// Load judged redirect turn IDs (redirects_or_overrules >= 0.70). Only each turn's newest judgment counts, so a
+	// turn scored by several judges doesn't get several chances to pass.
 	redirectTurns := make(map[string]bool)
 	jRows, err := st.DB.Query(`
-		SELECT DISTINCT turn_id FROM judgments
-		WHERE question_id = 'redirects_or_overrules' AND scalar_value >= 0.70
+		SELECT turn_id FROM (
+			SELECT turn_id, scalar_value, ROW_NUMBER() OVER (PARTITION BY turn_id ORDER BY judged_at DESC) AS n
+			FROM judgments WHERE question_id = 'redirects_or_overrules'
+		) WHERE n = 1 AND scalar_value >= 0.70
 	`)
 	if err == nil {
 		for jRows.Next() {
@@ -112,14 +131,20 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		_ = jRows.Close()
 	}
 
-	// Query turns within window.
-	q := `SELECT turn_id, session_id, seq, role, ts, token_est, repo FROM turns WHERE origin = '' AND ts >= ?`
-	args := []any{sinceISO}
+	// Load whole sessions that were active in the window: a session's kickoff and last message can fall outside it.
+	q := `
+		SELECT t.turn_id, t.session_id, t.role, t.ts, t.token_est, t.repo,
+			s.source_path LIKE '%/tasks/%' OR (t.role = 'user' AND t.text LIKE ? || '%')
+		FROM turns t JOIN sessions s ON s.session_id = t.session_id
+		WHERE t.origin = '' AND t.session_id IN (
+			SELECT session_id FROM turns WHERE origin = '' AND ts >= ? AND ts < ?
+		)`
+	args := []any{rolePrompt, sinceISO, untilISO}
 	if opts.Repo != "" {
-		q += ` AND repo = ?`
+		q += ` AND t.repo = ?`
 		args = append(args, opts.Repo)
 	}
-	q += ` ORDER BY session_id, seq ASC`
+	q += ` ORDER BY t.session_id, t.seq ASC`
 
 	rows, err := st.DB.Query(q, args...)
 	if err != nil {
@@ -130,17 +155,21 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 	type turnLite struct {
 		turnID    string
 		sessionID string
-		seq       int
 		role      string
 		ts        string
 		tokens    int
 		repo      string
 	}
+	delegated := make(map[string]bool)
 	sessTurns := make(map[string][]turnLite)
 	for rows.Next() {
 		var tl turnLite
-		if err := rows.Scan(&tl.turnID, &tl.sessionID, &tl.seq, &tl.role, &tl.ts, &tl.tokens, &tl.repo); err != nil {
+		var isDelegated bool
+		if err := rows.Scan(&tl.turnID, &tl.sessionID, &tl.role, &tl.ts, &tl.tokens, &tl.repo, &isDelegated); err != nil {
 			return nil, err
+		}
+		if isDelegated {
+			delegated[tl.sessionID] = true
 		}
 		sessTurns[tl.sessionID] = append(sessTurns[tl.sessionID], tl)
 	}
@@ -164,15 +193,32 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		return b
 	}
 
-	for _, list := range sessTurns {
-		if len(list) == 0 {
+	inWindow := func(ts string) bool { return ts >= sinceISO && ts < untilISO }
+	for sessionID, list := range sessTurns {
+		first := 0
+		for first < len(list) && !inWindow(list[first].ts) {
+			first++
+		}
+		if first == len(list) {
 			continue
 		}
-		repo := list[0].repo
-		week := isoWeekKey(list[0].ts)
+		repo := list[first].repo
+		week := isoWeekKey(list[first].ts)
 		rb := getBucket(byRepo, repo)
 		wb := getBucket(byWeek, week)
 
+		// Subagent and role-run prompts come from an agent, so they say nothing about how often a human steps in.
+		if delegated[sessionID] {
+			for _, b := range []*BucketStats{overall, rb, wb} {
+				b.DelegatedSessions++
+				for _, tl := range list {
+					if tl.role == "assistant" && inWindow(tl.ts) {
+						b.DelegatedAgentTurns++
+					}
+				}
+			}
+			continue
+		}
 		for _, b := range []*BucketStats{overall, rb, wb} {
 			b.Sessions++
 		}
@@ -182,7 +228,7 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 		for i, tl := range list {
 			if tl.role == "user" {
 				userIdxs = append(userIdxs, i)
-			} else if tl.role == "assistant" {
+			} else if tl.role == "assistant" && inWindow(tl.ts) {
 				for _, b := range []*BucketStats{overall, rb, wb} {
 					b.AgentTurns++
 				}
@@ -191,7 +237,10 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 
 		for pos, idx := range userIdxs {
 			tl := list[idx]
-			isBoundary := pos == 0 || (len(userIdxs) > 1 && pos == len(userIdxs)-1 && idx == len(list)-1)
+			if !inWindow(tl.ts) {
+				continue
+			}
+			isBoundary := pos == 0 || pos == len(userIdxs)-1
 			isRedirect := redirectTurns[tl.turnID]
 			isWarmup := pos < 2 || isRedirect
 			for _, b := range []*BucketStats{overall, rb, wb} {
@@ -212,17 +261,22 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 	}
 
 	// Add git merges (main and demo) in window.
-	gq := `SELECT repo, branch_kind, ts FROM git_merges WHERE ts >= ?`
-	gargs := []any{sinceISO}
+	gq := `SELECT repo, branch_kind, sha, ts FROM git_merges WHERE unixepoch(ts) >= unixepoch(?) AND unixepoch(ts) < unixepoch(?)`
+	gargs := []any{sinceISO, untilISO}
 	if opts.Repo != "" {
 		gq += ` AND repo = ?`
 		gargs = append(gargs, opts.Repo)
 	}
 	gRows, err := st.DB.Query(gq, gargs...)
 	if err == nil {
+		seen := make(map[string]bool) // the same repo can be stored under two names
 		for gRows.Next() {
-			var repo, kind, ts string
-			if gRows.Scan(&repo, &kind, &ts) == nil {
+			var repo, kind, sha, ts string
+			if gRows.Scan(&repo, &kind, &sha, &ts) == nil {
+				if seen[kind+sha] {
+					continue
+				}
+				seen[kind+sha] = true
 				week := isoWeekKey(ts)
 				rb := getBucket(byRepo, repo)
 				wb := getBucket(byWeek, week)
@@ -239,8 +293,8 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 	}
 
 	// Add telemetry: mem_show hydration & triage_focus_sec.
-	tq := `SELECT event_type, ts, repo, value_num FROM telemetry WHERE ts >= ?`
-	targs := []any{sinceISO}
+	tq := `SELECT event_type, ts, repo, value_num FROM telemetry WHERE ts >= ? AND ts < ?`
+	targs := []any{sinceISO, untilISO}
 	if opts.Repo != "" {
 		tq += ` AND repo = ?`
 		targs = append(targs, opts.Repo)
@@ -312,6 +366,7 @@ func Compute(st *store.Store, opts Options) (*Report, error) {
 	return &Report{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Since:       sinceISO,
+		Until:       untilISO,
 		RepoFilter:  opts.Repo,
 		Overall:     *overall,
 		ByRepo:      repoList,
@@ -330,17 +385,40 @@ func ExportJSON(rep *Report, path string) error {
 	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
-func Compare(current *Report, baselinePath string) (*Comparison, error) {
-	raw, err := os.ReadFile(baselinePath)
+// ReadBaseline returns the period a baseline file covers.
+func ReadBaseline(path string) (since, until string, err error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	var base Report
 	if err := json.Unmarshal(raw, &base); err != nil {
+		return "", "", err
+	}
+	if base.Since == "" || base.GeneratedAt == "" {
+		return "", "", fmt.Errorf("baseline %s has no since or generated_at", path)
+	}
+	if base.Until != "" {
+		return base.Since, base.Until, nil
+	}
+	return base.Since, base.GeneratedAt, nil
+}
+
+// Compare recounts the baseline's period from the Ledger, so a change in how turns are counted can't look like a
+// change in how you work. The numbers saved in the baseline file are not used.
+func Compare(st *store.Store, current *Report, baselinePath string) (*Comparison, error) {
+	since, until, err := ReadBaseline(baselinePath)
+	if err != nil {
+		return nil, err
+	}
+	base, err := Compute(st, Options{Since: since, Until: until, Repo: current.RepoFilter})
+	if err != nil {
 		return nil, err
 	}
 	return &Comparison{
-		BaselineGeneratedAt:            base.GeneratedAt,
+		BaselineSince:                  base.Since,
+		CurrentSince:                   current.Since,
+		BaselineGeneratedAt:            until,
 		CurrentGeneratedAt:             current.GeneratedAt,
 		DeltaMergesPerHumanTurn:        round3(current.Overall.MergesPerHumanTurn - base.Overall.MergesPerHumanTurn),
 		DeltaAgentTurnsPerHumanTurn:    round2(current.Overall.AgentTurnsPerHumanTurn - base.Overall.AgentTurnsPerHumanTurn),
