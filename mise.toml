@@ -10,6 +10,10 @@ run = "CGO_ENABLED=1 go build -tags 'fts5' -o bin/mem ./cmd/mem"
 description = "Run all Go tests"
 run = "CGO_ENABLED=1 go test -tags 'fts5' ./..."
 
+[tasks.typecheck]
+description = "Type-check the Pi extension (run `npm install --no-package-lock` first)"
+run = "npx --no-install tsc"
+
 [tasks.install]
 description = "Install mem into ~/.local/bin"
 run = "mkdir -p \"$HOME/.local/bin\" && CGO_ENABLED=1 GOBIN=\"$HOME/.local/bin\" go install -tags 'fts5' ./cmd/mem"

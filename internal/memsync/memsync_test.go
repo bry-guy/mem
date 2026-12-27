@@ -194,6 +194,26 @@ func TestUnlistedRepoNeverReachesTheSharedBucket(t *testing.T) {
 	}
 }
 
+func TestUnlistedRepoStaysLocalWithoutADefaultBucket(t *testing.T) {
+	s3 := &fakeS3{objects: map[string][]byte{}}
+	mac, tau := machine(t, s3, "mac"), machine(t, s3, "tau")
+	tau.Cfg.DefaultBucket, tau.Cfg.Repos = "", map[string]string{"mem": "mem-tau"}
+	ingest(t, tau, "other", "brain", turn("other", "a", "not shared", 1))
+	ingest(t, tau, "s1", "mem", turn("s1", "a", "shared", 1))
+	turns, _, err := tau.Waiting()
+	check(t, err)
+	if turns != 1 {
+		t.Fatalf("%d turns waiting, want only the listed repo's 1", turns)
+	}
+	push(t, tau)
+	if n := pull(t, mac); n != 1 {
+		t.Fatalf("mac received %d turns, want 1", n)
+	}
+	if got := text(t, mac, "s1:a"); got != "shared" {
+		t.Fatalf("mac has %q", got)
+	}
+}
+
 func TestChangedTurnIsSentAgain(t *testing.T) {
 	s3 := &fakeS3{objects: map[string][]byte{}}
 	mac, tau := machine(t, s3, "mac"), machine(t, s3, "tau")

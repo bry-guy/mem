@@ -3,10 +3,13 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 const execFileAsync = promisify(execFile);
+
+// A plain string enum: some model providers reject the anyOf schema that Type.Union produces.
+const stringEnum = <const T extends string[]>(values: T) => Type.Unsafe<T[number]>({ type: "string", enum: values });
 
 const PKG_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -125,7 +128,7 @@ export default function (pi: ExtensionAPI) {
 			query: Type.String({ description: "Search query text." }),
 			repo: Type.Optional(Type.String({ description: "Filter to one repository name." })),
 			file: Type.Optional(Type.String({ description: "Boost/filter turns touching this file path substring." })),
-			mode: Type.Optional(StringEnum(["fts", "fts+vec", "fts+vec+judge"] as const)),
+			mode: Type.Optional(stringEnum(["fts", "fts+vec", "fts+vec+judge"])),
 			limit: Type.Optional(Type.Number({ description: "Maximum results (default 10)." })),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
@@ -171,7 +174,7 @@ export default function (pi: ExtensionAPI) {
 			"Call mem_report when finishing a unit of work, parking, or pausing for another role (NEEDS_YOU) with status, goal, summary, and any waiting_on, decisions, assumptions, or evidence.",
 		],
 		parameters: Type.Object({
-			status: StringEnum(["DONE", "DONE_ASSUMPTIONS", "PARTIAL", "PARKED", "STOPPED", "NEEDS_YOU", "ACTIVE"] as const),
+			status: stringEnum(["DONE", "DONE_ASSUMPTIONS", "PARTIAL", "PARKED", "STOPPED", "NEEDS_YOU", "ACTIVE"]),
 			goal: Type.String({ description: "Concise goal of this unit of work." }),
 			summary: Type.Optional(Type.String({ description: "Terse current-state or outcome summary." })),
 			waiting_on: Type.Optional(Type.String({ description: "What/who this session is waiting on if paused or NEEDS_YOU." })),
