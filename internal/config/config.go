@@ -76,12 +76,13 @@ type RadarConfig struct {
 	EmbedTimeoutMS int `json:"embed_timeout_ms,omitempty"`
 }
 
-// SyncConfig turns on `mem sync`. Sync is off unless host, endpoint and default_bucket are all set.
+// SyncConfig turns on `mem sync`. Sync is off unless host, endpoint and at least one bucket are set.
 type SyncConfig struct {
 	Host     string `json:"host,omitempty"`     // this machine's name, the prefix it writes under (e.g. "mac")
 	Endpoint string `json:"endpoint,omitempty"` // S3-compatible server URL
 	Region   string `json:"region,omitempty"`
 	// DefaultBucket gets every session whose repo is not in Repos, so an unlisted repo is never shared by accident.
+	// When it is empty those sessions stay on this machine.
 	DefaultBucket string            `json:"default_bucket,omitempty"`
 	Repos         map[string]string `json:"repos,omitempty"` // repo name -> bucket
 	Pull          []string          `json:"pull,omitempty"`  // extra buckets to read only
@@ -123,7 +124,7 @@ func (c SyncConfig) Credentials() (id, secret string, err error) {
 }
 
 func (c SyncConfig) Enabled() bool {
-	return c.Host != "" && c.Endpoint != "" && c.DefaultBucket != ""
+	return c.Host != "" && c.Endpoint != "" && (c.DefaultBucket != "" || len(c.Repos) > 0 || len(c.Pull) > 0)
 }
 
 func DefaultHome() string {

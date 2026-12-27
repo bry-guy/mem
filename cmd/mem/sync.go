@@ -159,7 +159,8 @@ func syncStatus(cfg *config.Config, st *store.Store, asJSON bool, out io.Writer)
 		fmt.Fprintln(out, "Sync is off on this machine.")
 		return nil
 	}
-	turns, manifests, err := st.UnsyncedItems()
+	s := &memsync.Syncer{St: st, Cfg: cfg.Sync}
+	turns, manifests, err := s.Waiting()
 	if err != nil {
 		return err
 	}
@@ -169,18 +170,18 @@ func syncStatus(cfg *config.Config, st *store.Store, asJSON bool, out io.Writer)
 	}
 	lastOK, _, _ := st.GetMeta(syncOKKey)
 	lastErr, _, _ := st.GetMeta(syncErrorKey)
-	queued := (&memsync.Syncer{St: st, Cfg: cfg.Sync}).Queued()
+	queued := s.Queued()
 	if asJSON {
 		return writeJSON(out, map[string]any{
 			"enabled": true, "host": cfg.Sync.Host, "endpoint": cfg.Sync.Endpoint, "last_ok": lastOK, "last_error": lastErr,
-			"turns_to_push": len(turns), "manifests_to_push": len(manifests), "batches_queued": queued, "turns_received": received,
+			"turns_to_push": turns, "manifests_to_push": manifests, "batches_queued": queued, "turns_received": received,
 		})
 	}
 	fmt.Fprintf(out, "Host %s -> %s\nLast good sync: %s\n", cfg.Sync.Host, cfg.Sync.Endpoint, orNever(lastOK))
 	if lastErr != "" {
 		fmt.Fprintf(out, "Last error: %s\n", lastErr)
 	}
-	fmt.Fprintf(out, "Waiting to send: %d turns, %d manifests, %d queued batches\n", len(turns), len(manifests), queued)
+	fmt.Fprintf(out, "Waiting to send: %d turns, %d manifests, %d queued batches\n", turns, manifests, queued)
 	for host, n := range received {
 		fmt.Fprintf(out, "Received from %s: %d turns\n", host, n)
 	}

@@ -61,7 +61,7 @@ func (s *Syncer) now() time.Time {
 
 func validate(cfg config.SyncConfig) error {
 	if !cfg.Enabled() {
-		return errors.New("sync is not configured: set sync.host, sync.endpoint and sync.default_bucket in config.json")
+		return errors.New("sync is not configured: set sync.host, sync.endpoint and sync.default_bucket or sync.repos in config.json")
 	}
 	if !validName.MatchString(cfg.Host) {
 		return fmt.Errorf("sync.host %q must be lowercase letters, digits and dashes", cfg.Host)
@@ -75,7 +75,10 @@ func validate(cfg config.SyncConfig) error {
 }
 
 func buckets(cfg config.SyncConfig) []string {
-	out := append([]string{cfg.DefaultBucket}, cfg.Pull...)
+	out := slices.Clone(cfg.Pull)
+	if cfg.DefaultBucket != "" {
+		out = append(out, cfg.DefaultBucket)
+	}
 	for _, b := range cfg.Repos {
 		out = append(out, b)
 	}
@@ -94,7 +97,8 @@ type PlanRow struct {
 
 type work struct{ turns, manifests []store.SyncState }
 
-// pending groups unsynced items by bucket. A session stays in the bucket it was first pushed to.
+// pending groups unsynced items by bucket. A session stays in the bucket it was first pushed to. Sessions with no bucket
+// are left out.
 func (s *Syncer) pending() (map[string]*work, error) {
 	routes, err := s.St.SyncRoutes()
 	if err != nil {
@@ -113,6 +117,9 @@ func (s *Syncer) pending() (map[string]*work, error) {
 			}
 			routes[it.SessionID] = b
 		}
+		if b == "" {
+			return &work{}
+		}
 		if out[b] == nil {
 			out[b] = &work{}
 		}
@@ -127,6 +134,16 @@ func (s *Syncer) pending() (map[string]*work, error) {
 		w.manifests = append(w.manifests, it)
 	}
 	return out, nil
+}
+
+// Waiting counts the turns and manifests the next Push would send.
+func (s *Syncer) Waiting() (turns, manifests int, err error) {
+	byBucket, err := s.pending()
+	for _, w := range byBucket {
+		turns += len(w.turns)
+		manifests += len(w.manifests)
+	}
+	return turns, manifests, err
 }
 
 // Plan reports what Push would send, without contacting the server.
