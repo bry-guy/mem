@@ -647,7 +647,8 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
-	since := fs.String("since", "30d", "lookback window (e.g. 30d, 4w, 2026-11-15)")
+	since := fs.String("since", "", "lookback window (e.g. 30d, 4w, 2026-11-15; default 30d, or the end of the baseline with --compare)")
+	until := fs.String("until", "", "end of the window (same formats as --since; default now)")
 	repo := fs.String("repo", "", "filter by repo")
 	exportPath := fs.String("export", "", "export baseline JSON snapshot to path")
 	comparePath := fs.String("compare", "", "compare current stats against baseline JSON file")
@@ -661,7 +662,12 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	}
 	defer st.Close()
 
-	rep, err := stats.Compute(st, stats.Options{Since: *since, Repo: *repo})
+	if *since == "" && *comparePath != "" {
+		if _, *since, err = stats.ReadBaseline(*comparePath); err != nil {
+			return err
+		}
+	}
+	rep, err := stats.Compute(st, stats.Options{Since: *since, Until: *until, Repo: *repo})
 	if err != nil {
 		return err
 	}
@@ -672,14 +678,16 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	}
 
 	if *comparePath != "" {
-		cmp, err := stats.Compare(rep, *comparePath)
+		cmp, err := stats.Compare(st, rep, *comparePath)
 		if err != nil {
 			return err
 		}
 		if *asJSON {
 			return writeJSON(out, cmp)
 		}
-		fmt.Fprintf(out, "Comparison vs baseline (%s):\n", cmp.BaselineGeneratedAt)
+		fmt.Fprintf(out, "Baseline %.10s to %.10s -> current from %.10s (%d -> %d sessions, %d -> %d human turns):\n",
+			cmp.BaselineSince, cmp.BaselineGeneratedAt, cmp.CurrentSince,
+			cmp.Baseline.Sessions, cmp.Current.Sessions, cmp.Baseline.HumanTurns, cmp.Current.HumanTurns)
 		fmt.Fprintf(out, "  Merges / human turn:       %.3f -> %.3f (%+.3f)\n", cmp.Baseline.MergesPerHumanTurn, cmp.Current.MergesPerHumanTurn, cmp.DeltaMergesPerHumanTurn)
 		fmt.Fprintf(out, "  Agent turns / human turn:  %.2f -> %.2f (%+.2f)\n", cmp.Baseline.AgentTurnsPerHumanTurn, cmp.Current.AgentTurnsPerHumanTurn, cmp.DeltaAgentTurnsPerHumanTurn)
 		fmt.Fprintf(out, "  Mid-flight / session:      %.3f -> %.3f (%+.3f)\n", cmp.Baseline.MidFlightInterventionRate, cmp.Current.MidFlightInterventionRate, cmp.DeltaMidFlightInterventionRate)
@@ -695,8 +703,8 @@ func cmdStats(args []string, globalHome string, globalJSON bool, out io.Writer) 
 
 	o := rep.Overall
 	fmt.Fprintf(out, "mem stats (since %s):\n", rep.Since)
-	fmt.Fprintf(out, "  Sessions: %d | Human turns: %d (boundary:%d mid-flight:%d redirects:%d) | Agent turns: %d\n",
-		o.Sessions, o.HumanTurns, o.BoundaryHumanTurns, o.MidFlightHumanTurns, o.RedirectTurns, o.AgentTurns)
+	fmt.Fprintf(out, "  Sessions: %d | Human turns: %d (boundary:%d mid-flight:%d redirects:%d) | Agent turns: %d | Delegated: %d sessions, %d agent turns\n",
+		o.Sessions, o.HumanTurns, o.BoundaryHumanTurns, o.MidFlightHumanTurns, o.RedirectTurns, o.AgentTurns, o.DelegatedSessions, o.DelegatedAgentTurns)
 	fmt.Fprintf(out, "  Leverage: %.3f main merges/human turn | %.2f agent turns/human turn | main:%d demo:%d (yield:%.2f)\n",
 		o.MergesPerHumanTurn, o.AgentTurnsPerHumanTurn, o.MainMerges, o.DemoMerges, o.DemoToShipYield)
 	fmt.Fprintf(out, "  Posture:  mid-flight/session=%.2f | warmup tokens/session=%.1f | triage=%.1fs (%d) | mem_show rate=%.4f (%d)\n",
