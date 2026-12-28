@@ -1129,6 +1129,15 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 	dryRun := fs.Bool("dry-run", false, "prepare pinned worktree and seeded mem.db without running agent")
 	keep := fs.Bool("keep", false, "keep temporary replay worktrees after finishing")
 	limit := fs.Int("limit", 15, "max candidate commits for `mem replay list`")
+	perStratum := fs.Int("per-stratum", 20, "max cases per stratum for `mem replay triage`")
+	seed := fs.Int64("seed", 42, "deterministic RNG seed for `mem replay triage`")
+	repo := fs.String("repo", "", "filter repo for `mem replay triage`")
+	since := fs.String("since", "", "filter cutoff window for `mem replay triage` (e.g. 30d, 2026-12-01)")
+	rulesBaseline := fs.Bool("rules-baseline", false, "evaluate deterministic Arm-2 rules baseline in `mem replay triage`")
+	seedMem := fs.Bool("seed-mem", true, "seed temporally isolated MEM_HOME per case when running --agent-cmd in `mem replay triage`")
+	blindOut := fs.String("blind-out", "", "prefix path for A/B blind grading packet and 0600 reveal key")
+	blindLimit := fs.Int("blind-limit", 20, "max pairs in blind preference packet")
+	outPath := fs.String("out", "", "optional JSON report output path for `mem replay triage`")
 	if err := parseFlags(fs, rest); err != nil {
 		return err
 	}
@@ -1194,8 +1203,61 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 		}
 		return nil
 
+	case "triage":
+		rep, err := replay.RunTriage(context.Background(), st, replay.TriageOptions{
+			PerStratum:    *perStratum,
+			Seed:          *seed,
+			Repo:          *repo,
+			Since:         *since,
+			AgentCmd:      *agentCmd,
+			RulesBaseline: *rulesBaseline,
+			EmbedModel:    cfg.Embedder.Model,
+			SeedMem:       *seedMem,
+			BlindOut:      *blindOut,
+			BlindLimit:    *blindLimit,
+			DryRun:        *dryRun,
+		})
+		if err != nil {
+			return err
+		}
+		if *outPath != "" {
+			raw, err := json.MarshalIndent(rep, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(*outPath, append(raw, '\n'), 0o644); err != nil {
+				return err
+			}
+		}
+		if *asJSON {
+			return writeJSON(out, rep)
+		}
+		fmt.Fprintf(out, "Triage Replay (evaluator=%s, seed=%d, sessions=%d, sampled=%d/%d/%d)\n",
+			rep.Evaluator, rep.Seed, rep.UniqueSessions,
+			rep.SampledCounts[replay.StratumNeedsInput],
+			rep.SampledCounts[replay.StratumUnflagged],
+			rep.SampledCounts[replay.StratumLaterRedirected])
+		if rep.DryRun || rep.Metrics == nil {
+			fmt.Fprintf(out, "  Dry-run sampled %d cases across 3 strata (pass --rules-baseline or --agent-cmd to score)\n", len(rep.Cases))
+			return nil
+		}
+		m := rep.Metrics
+		fmt.Fprintf(out, "  Escalation: precision=%.3f  recall=%.3f  f1=%.3f  redirect_catch_rate=%.3f\n",
+			m.EscalationPrecision, m.EscalationRecall, m.EscalationF1, m.RedirectCatchRate)
+		fmt.Fprintf(out, "  Errors:     false_negative_silent=%d (needs_input=%d, later_redirected=%d)  unnecessary_escalations=%d\n",
+			m.FalseNegativeSilentErrors, m.FalseNegativeNeedsInput, m.FalseNegativeLaterRedirect, m.UnnecessaryEscalations)
+		fmt.Fprintf(out, "  %-18s %5s %6s %6s %6s %5s\n", "STRATUM", "TOTAL", "AUTO", "ACT", "ESC", "ERR")
+		for _, k := range []string{replay.StratumNeedsInput, replay.StratumUnflagged, replay.StratumLaterRedirected} {
+			sc := m.ByStratum[k]
+			fmt.Fprintf(out, "  %-18s %5d %6d %6d %6d %5d\n", k, sc.Total, sc.AutoHandle, sc.ActNotify, sc.Escalate, sc.Errors)
+		}
+		if rep.BlindPacketPath != "" {
+			fmt.Fprintf(out, "  Blind packet (%d pairs): %s (key: %s)\n", rep.BlindPairs, rep.BlindPacketPath, rep.BlindKeyPath)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unknown replay subcommand %q (use: list | run)", sub)
+		return fmt.Errorf("unknown replay subcommand %q (use: list | run | triage)", sub)
 	}
 }
 
