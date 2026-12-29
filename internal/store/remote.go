@@ -281,12 +281,17 @@ func (s *Store) SyncApplied(bucket, key string) (bool, error) {
 func (s *Store) ApplySynced(bucket, key, host, vecModel string, b SyncBatch) (int, error) {
 	for _, t := range b.Turns { // vec0's DDL can't run inside the transaction below
 		if t.VecModel == vecModel && len(t.Vecs) > 0 && !s.HasVecTable() {
-			if _, err := s.EnsureVecTable(vecModel, len(t.Vecs[0])/4); err != nil {
+			recreated, err := s.EnsureVecTable(vecModel, len(t.Vecs[0])/4)
+			if err != nil {
 				return 0, err
+			}
+			if recreated {
+				_, _ = s.HydrateVecFromCache(vecModel)
 			}
 			break
 		}
 	}
+	hasVec := s.HasVecTable()
 	curModel, _, err := s.GetMeta("vec_model")
 	if err != nil {
 		return 0, err
@@ -366,7 +371,7 @@ func (s *Store) ApplySynced(bucket, key, host, vecModel string, b SyncBatch) (in
 				return 0, err
 			}
 		}
-		if err := applyVecs(tx, st, vecModel, curModel, curDims); err != nil {
+		if err := applyVecs(tx, st, vecModel, curModel, curDims, hasVec); err != nil {
 			return 0, fmt.Errorf("sync vectors %s: %w", t.TurnID, err)
 		}
 		applied++
@@ -392,12 +397,12 @@ func (s *Store) ApplySynced(bucket, key, host, vecModel string, b SyncBatch) (in
 	return applied, tx.Commit()
 }
 
-func applyVecs(tx *sql.Tx, st SyncedTurn, vecModel, curModel, curDims string) error {
+func applyVecs(tx *sql.Tx, st SyncedTurn, vecModel, curModel, curDims string, hasVec bool) error {
 	chunks := prose.Chunks(st.Turn.Text)
 	if st.VecModel != vecModel || len(st.Vecs) == 0 || len(st.Vecs) != len(chunks) {
 		return nil
 	}
-	indexable := curModel == vecModel
+	indexable := hasVec && curModel == vecModel
 	now := time.Now().UTC().Format(time.RFC3339)
 	for i, blob := range st.Vecs {
 		if len(blob) == 0 || len(blob)%4 != 0 {
@@ -414,6 +419,14 @@ func applyVecs(tx *sql.Tx, st SyncedTurn, vecModel, curModel, curDims string) er
 	if !indexable {
 		return nil
 	}
+	getExisting, err := tx.Prepare(`SELECT repo, embedding FROM turns_vec WHERE chunk_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer getExisting.Close()
+	if turnVecsUnchanged(getExisting, st.Turn.TurnID, st.Turn.Repo, st.Vecs) {
+		return nil
+	}
 	for i := 0; ; i++ {
 		r, err := tx.Exec(`DELETE FROM turns_vec WHERE chunk_id = ?`, ChunkID(st.Turn.TurnID, i))
 		if err != nil {
@@ -424,7 +437,7 @@ func applyVecs(tx *sql.Tx, st SyncedTurn, vecModel, curModel, curDims string) er
 		}
 	}
 	for i, blob := range st.Vecs {
-		if _, err := tx.Exec(`INSERT INTO turns_vec(chunk_id, embedding) VALUES(?, ?)`, ChunkID(st.Turn.TurnID, i), blob); err != nil {
+		if _, err := tx.Exec(`INSERT INTO turns_vec(chunk_id, repo, embedding) VALUES(?, ?, ?)`, ChunkID(st.Turn.TurnID, i), st.Turn.Repo, blob); err != nil {
 			return err
 		}
 	}

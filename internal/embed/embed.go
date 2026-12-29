@@ -358,6 +358,9 @@ func IndexTurns(ctx context.Context, st *store.Store, emb Embedder, opts IndexOp
 	if err := st.ReplaceTurnVecs(byTurn); err != nil {
 		return nil, err
 	}
+	if calModel, _, _ := st.GetMeta("vec_dist_cutoff_model"); calModel != modelID {
+		_, _ = st.CalibrateVecDistCutoff(modelID)
+	}
 	res.Indexed = len(byTurn)
 	return res, nil
 }

@@ -320,6 +320,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	asJSON := fs.Bool("json", globalJSON, "JSON output")
 	repo := fs.String("repo", "", "filter by repo")
 	file := fs.String("file", "", "filter/boost by touched file path substring")
+	sessionID := fs.String("session", os.Getenv("MEM_SESSION_ID"), "calling session ID for telemetry")
 	modeStr := fs.String("mode", string(search.ModeFull), "search mode: fts | fts+vec | fts+vec+judge")
 	schema := fs.String("schema", "", "pin judgment schema version (e.g. 2.0.0, 1.0.0); empty = auto")
 	limit := fs.Int("limit", 10, "max hits")
@@ -360,6 +361,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 		Mode:            search.Mode(*modeStr),
 		Limit:           *limit,
 		MinScore:        *minScore,
+		MaxVecDist:      cfg.Radar.MaxVecDistance,
 		Embedder:        emb,
 		JudgeSchema:     schemaSel,
 		PreferredSchema: judge.SchemaHash(),
@@ -371,6 +373,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	_ = st.RecordTelemetry(store.TelemetryEvent{
 		EventType: "mem_search",
 		Repo:      *repo,
+		SessionID: *sessionID,
 		ValueNum:  float64(len(hits)),
 		Meta:      map[string]any{"mode": *modeStr, "duration_ms": time.Since(start).Milliseconds()},
 	})
@@ -463,6 +466,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 		Mode:            search.ModeFull,
 		Limit:           lim,
 		MinScore:        thresh,
+		MaxVecDist:      cfg.Radar.MaxVecDistance,
 		Embedder:        emb,
 		EmbedTimeout:    time.Duration(cfg.Radar.EmbedTimeoutMS) * time.Millisecond,
 		JudgeSchema:     schemaSel,
@@ -479,6 +483,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	_ = st.RecordTelemetry(store.TelemetryEvent{
 		EventType: evType,
 		Repo:      *repo,
+		SessionID: *excludeSession,
 		ValueNum:  float64(len(hits)),
 		Meta:      map[string]any{"duration_ms": time.Since(start).Milliseconds(), "threshold": thresh},
 	})
@@ -888,6 +893,7 @@ func cmdEmbed(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	batch := fs.Int("batch", 32, "batch size")
 	provider := fs.String("provider", "", "override embedder provider (openai|gemini|local-hash)")
 	model := fs.String("model", "", "override embedder model")
+	prune := fs.Bool("prune", false, "delete vec_cache entries for models other than the active model and VACUUM")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -902,6 +908,18 @@ func cmdEmbed(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	}
 	if *model != "" {
 		cfg.Embedder.Model = *model
+	}
+
+	if *prune {
+		removed, err := st.PruneVecCache(cfg.Embedder.Model)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeJSON(out, map[string]any{"kept_model": cfg.Embedder.Model, "pruned": removed})
+		}
+		fmt.Fprintf(out, "Pruned %d cached vectors from unused models (kept %s) and vacuumed mem.db\n", removed, cfg.Embedder.Model)
+		return nil
 	}
 
 	sinceISO := ""

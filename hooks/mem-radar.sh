@@ -22,7 +22,7 @@ if [ -n "$cwd" ]; then
   fi
 fi
 
-set -- radar --timeout 1s
+set -- radar --timeout 1500ms
 [ -n "$repo" ] && set -- "$@" --repo "$repo"
 [ -n "$session_id" ] && set -- "$@" --exclude-session "$session_id"
 set -- "$@" "$prompt"

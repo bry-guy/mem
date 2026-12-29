@@ -77,6 +77,8 @@ type RadarConfig struct {
 	Limit     int     `json:"limit"`
 	// EmbedTimeoutMS bounds the query embedding, which may be a remote call; past it radar uses word search alone.
 	EmbedTimeoutMS int `json:"embed_timeout_ms,omitempty"`
+	// MaxVecDistance optionally overrides the auto-calibrated L2 distance cutoff for vector matches (0 = auto).
+	MaxVecDistance float64 `json:"max_vec_distance,omitempty"`
 }
 
 // SyncConfig turns on `mem sync`. Sync is off unless host, endpoint and at least one bucket are set.

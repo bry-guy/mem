@@ -13,6 +13,7 @@ import (
 	"github.com/bry-guy/mem/internal/config"
 	"github.com/bry-guy/mem/internal/ingest"
 	"github.com/bry-guy/mem/internal/judge"
+	"github.com/bry-guy/mem/internal/store"
 )
 
 func withRefreshLock(path string, final bool, fn func(*os.File) error) (bool, error) {
@@ -84,6 +85,9 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 				return err
 			}
 		}
+		if *final {
+			syncGitMergesForSession(st, *id, path)
+		}
 		_, err = stamp.WriteAt([]byte{1}, 0)
 		return err
 	})
@@ -101,4 +105,32 @@ func cmdRefresh(args []string, home string, out io.Writer) error {
 		return embedErr
 	})
 	return err
+}
+
+const gitMergeSyncInterval = time.Hour
+
+// syncGitMergesForSession keeps git_merges fresh on settled refreshes without running git log on every turn.
+func syncGitMergesForSession(st *store.Store, sessionID, sourcePath string) {
+	var sess *store.Session
+	if sessionID != "" {
+		sess, _ = st.GetSession(sessionID)
+	}
+	if sess == nil && sourcePath != "" {
+		var id string
+		if st.DB.QueryRow(`SELECT session_id FROM sessions WHERE source_path = ?`, sourcePath).Scan(&id) == nil && id != "" {
+			sess, _ = st.GetSession(id)
+		}
+	}
+	if sess == nil || sess.Cwd == "" || sess.Repo == "" {
+		return
+	}
+	metaKey := "git_merges_sync:" + sess.Repo
+	if last, ok, _ := st.GetMeta(metaKey); ok {
+		if t, err := time.Parse(time.RFC3339, last); err == nil && time.Since(t) < gitMergeSyncInterval {
+			return
+		}
+	}
+	if _, _, err := ingest.SyncRepoGitMerges(st, sess.Cwd); err == nil {
+		_ = st.SetMeta(metaKey, time.Now().UTC().Format(time.RFC3339))
+	}
 }

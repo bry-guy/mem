@@ -1,6 +1,8 @@
 package store
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
 	"github.com/bry-guy/mem/internal/prose"
@@ -225,5 +227,75 @@ func TestJudgmentSchemaVersionSwitchingAndIsolation(t *testing.T) {
 	}
 	if len(v2Map["s-ver:1"]) != 1 || len(v2Map["s-ver:2"]) != 0 {
 		t.Fatalf("pinned 2.0.0 mismatch: t1=%+v t2=%+v", v2Map["s-ver:1"], v2Map["s-ver:2"])
+	}
+}
+
+func TestVecPartitionCalibrationAndPrune(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed 60 synthetic vectors for active model clustered around a ~0.85 pairwise L2 distance, plus stale model rows.
+	for i := range 60 {
+		angle := float64(i) * (2 * math.Pi / 60.0)
+		// Base component 0.75 + ring radius 0.66 -> unit norm, median pairwise L2 ~0.93 -> 0.98*med ~0.91.
+		v := []float32{0.75, float32(0.66 * math.Cos(angle)), float32(0.66 * math.Sin(angle)), 0}
+		if err := st.PutVecCache(fmt.Sprintf("h-%03d", i), "active-model", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutVecCache("old-1", "old-model", []float32{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSessionAndTurns(Session{
+		SessionID: "s-a", Harness: "pi", Repo: "repo-a", StartedAt: "2026-12-10T10:00:00Z", UpdatedAt: "2026-12-10T10:00:00Z",
+	}, []Turn{
+		{TurnID: "s-a:1", SessionID: "s-a", Seq: 1, Role: "user", Timestamp: "2026-12-10T10:00:00Z", Text: "alpha repo turn", ProseText: "alpha repo turn", ProseHash: prose.Hash("alpha repo turn"), Repo: "repo-a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSessionAndTurns(Session{
+		SessionID: "s-b", Harness: "pi", Repo: "repo-b", StartedAt: "2026-12-10T10:00:00Z", UpdatedAt: "2026-12-10T10:00:00Z",
+	}, []Turn{
+		{TurnID: "s-b:1", SessionID: "s-b", Seq: 1, Role: "user", Timestamp: "2026-12-10T10:00:00Z", Text: "beta repo turn", ProseText: "beta repo turn", ProseHash: prose.Hash("beta repo turn"), Repo: "repo-b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.PutVecCache(prose.Hash("alpha repo turn"), "active-model", []float32{1, 0, 0, 0})
+	_ = st.PutVecCache(prose.Hash("beta repo turn"), "active-model", []float32{1, 0, 0, 0})
+
+	n, err := st.HydrateVecFromCache("active-model")
+	if err != nil || n != 2 {
+		t.Fatalf("HydrateVecFromCache: n=%d err=%v", n, err)
+	}
+
+	// Partitioned query for repo-b must return only repo-b even though repo-a has an identical vector.
+	var cid, repo string
+	if err := st.DB.QueryRow(`SELECT chunk_id, repo FROM turns_vec WHERE repo = ? AND embedding MATCH ? AND k = 1`,
+		"repo-b", PackFloat32s([]float32{1, 0, 0, 0})).Scan(&cid, &repo); err != nil {
+		t.Fatalf("partitioned knn: %v", err)
+	}
+	if cid != "s-b:1#0" || repo != "repo-b" {
+		t.Fatalf("got chunk=%s repo=%s, want s-b:1#0 repo-b", cid, repo)
+	}
+
+	// Cutoff must calibrate below DefaultMaxVecDist on the clustered corpus.
+	cutoff := st.VecDistCutoff()
+	if cutoff <= 0.60 || cutoff >= DefaultMaxVecDist {
+		t.Fatalf("expected calibrated cutoff in (0.60, %.2f), got %.4f", DefaultMaxVecDist, cutoff)
+	}
+
+	// PruneVecCache must drop only the unused model.
+	pruned, err := st.PruneVecCache("active-model")
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneVecCache: pruned=%d err=%v", pruned, err)
+	}
+	if _, ok, _ := st.GetVecCache("old-1", "old-model"); ok {
+		t.Fatalf("expected old-model entry to be pruned")
+	}
+	if _, ok, _ := st.GetVecCache("h-000", "active-model"); !ok {
+		t.Fatalf("expected active-model entry to remain")
 	}
 }
