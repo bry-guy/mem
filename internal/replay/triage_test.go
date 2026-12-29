@@ -220,3 +220,54 @@ func TestRunTriageCustomAgentCmdIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenReposAreNeitherSampledNorSeeded(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var js []store.Judgment
+	for _, repo := range []string{"finances", "app"} {
+		turns := []store.Turn{
+			{TurnID: repo + ":1", SessionID: repo, Seq: 1, Role: "user", Timestamp: "2026-12-20T10:00:00Z", Text: "start", Repo: repo},
+			{TurnID: repo + ":2", SessionID: repo, Seq: 2, Role: "assistant", Timestamp: "2026-12-20T10:01:00Z", Text: "Which option?", Repo: repo},
+			{TurnID: repo + ":3", SessionID: repo, Seq: 3, Role: "user", Timestamp: "2026-12-20T10:02:00Z", Text: "the first", Repo: repo},
+		}
+		if err := st.UpsertSessionAndTurns(store.Session{SessionID: repo, Harness: "pi", Repo: repo, StartedAt: "2026-12-20T10:00:00Z", UpdatedAt: "2026-12-20T10:02:00Z"}, turns); err != nil {
+			t.Fatal(err)
+		}
+		js = append(js, store.Judgment{TurnID: repo + ":2", SessionID: repo, QuestionID: "needs_input", ScalarValue: 0.9, Model: "m", SchemaHash: "3.1.0:x", JudgedAt: "2026-12-20T10:05:00Z"})
+		if _, err := st.SaveManifest(store.Manifest{SessionID: repo, Status: "DONE", CreatedAt: "2026-12-20T10:03:00Z"}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AppendJudgments(js, false); err != nil {
+		t.Fatal(err)
+	}
+
+	cases, err := SampleTriageCases(st, TriageOptions{HiddenRepos: []string{"finances"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) != 1 || cases[0].Input.Repo != "app" {
+		t.Errorf("sampled %+v, want only app", cases)
+	}
+
+	home := t.TempDir()
+	if _, _, _, _, err := SeedBefore(st, home, "2026-12-21T00:00:00Z", "", "finances"); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	for repo, want := range map[string]bool{"app": true, "finances": false} {
+		turn, _ := dst.GetTurn(repo + ":1")
+		mf, _ := dst.LatestManifest(repo)
+		if (turn != nil) != want || (mf != nil) != want {
+			t.Errorf("%s: seeded turn %v, manifest %v; want %v", repo, turn != nil, mf != nil, want)
+		}
+	}
+}

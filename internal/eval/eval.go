@@ -543,14 +543,15 @@ type DisagreementCandidate struct {
 }
 
 // FindDisagreements compares local vs teacher judge across up to sampleLimit turns and returns top disagreements.
-func FindDisagreements(ctx context.Context, st *store.Store, localJ, teacherJ judge.Judge, sampleLimit, topK int) ([]DisagreementCandidate, error) {
+func FindDisagreements(ctx context.Context, st *store.Store, localJ, teacherJ judge.Judge, sampleLimit, topK int, hiddenRepos ...string) ([]DisagreementCandidate, error) {
 	if sampleLimit <= 0 {
 		sampleLimit = 150
 	}
 	if topK <= 0 {
 		topK = 30
 	}
-	rows, err := st.DB.Query(`SELECT turn_id FROM turns WHERE prose_text != '' ORDER BY ts DESC LIMIT ?`, sampleLimit)
+	rows, err := st.DB.Query(`SELECT turn_id FROM turns WHERE prose_text != '' AND repo NOT IN (SELECT value FROM json_each(?)) ORDER BY ts DESC LIMIT ?`,
+		store.JSONList(hiddenRepos), sampleLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +604,7 @@ func FindDisagreements(ctx context.Context, st *store.Store, localJ, teacherJ ju
 }
 
 // MineCandidateQueries scans historical turns for cross-session file links and supersession chains.
-func MineCandidateQueries(st *store.Store, limit int) ([]GoldenQuery, error) {
+func MineCandidateQueries(st *store.Store, limit int, hiddenRepos ...string) ([]GoldenQuery, error) {
 	if limit <= 0 {
 		limit = 25
 	}
@@ -616,8 +617,9 @@ func MineCandidateQueries(st *store.Store, limit int) ([]GoldenQuery, error) {
 		FROM turns t
 		JOIN judgments j ON j.turn_id = t.turn_id
 		WHERE j.question_id = 'supersedes_prior' AND j.scalar_value >= 0.65
+			AND t.repo NOT IN (SELECT value FROM json_each(?))
 		ORDER BY t.ts DESC LIMIT ?
-	`, limit/2+1)
+	`, store.JSONList(hiddenRepos), limit/2+1)
 	if err == nil {
 		for rows.Next() {
 			var tid, sid, repo, text string
@@ -646,8 +648,9 @@ func MineCandidateQueries(st *store.Store, limit int) ([]GoldenQuery, error) {
 		SELECT turn_id, repo, prose_text
 		FROM turns
 		WHERE role = 'user' AND length(prose_text) >= 40
+			AND repo NOT IN (SELECT value FROM json_each(?))
 		ORDER BY ts DESC LIMIT ?
-	`, limit)
+	`, store.JSONList(hiddenRepos), limit)
 	if err == nil {
 		for dRows.Next() && len(out) < limit {
 			var tid, repo, text string

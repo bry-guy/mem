@@ -34,6 +34,7 @@ type TriageOptions struct {
 	PerStratum    int
 	Seed          int64
 	Repo          string
+	HiddenRepos   []string // never sampled, and left out of the seeded Ledger
 	Since         string
 	AgentCmd      string
 	RulesBaseline bool
@@ -70,12 +71,12 @@ type TriageCaseInput struct {
 }
 
 type TriageCaseGroundTruth struct {
-	Stratum             string  `json:"stratum"`
-	TargetNeedsInput    float64 `json:"target_needs_input_score,omitempty"`
-	ActualHumanTurnID   string  `json:"actual_human_turn_id,omitempty"`
-	ActualHumanReply    string  `json:"actual_human_reply,omitempty"`
-	RedirectTurnID      string  `json:"redirect_turn_id,omitempty"`
-	RedirectScore       float64 `json:"redirect_score,omitempty"`
+	Stratum           string  `json:"stratum"`
+	TargetNeedsInput  float64 `json:"target_needs_input_score,omitempty"`
+	ActualHumanTurnID string  `json:"actual_human_turn_id,omitempty"`
+	ActualHumanReply  string  `json:"actual_human_reply,omitempty"`
+	RedirectTurnID    string  `json:"redirect_turn_id,omitempty"`
+	RedirectScore     float64 `json:"redirect_score,omitempty"`
 }
 
 type TriageCase struct {
@@ -115,15 +116,15 @@ type StratumCounts struct {
 }
 
 type TriageMetrics struct {
-	EscalationPrecision         float64                  `json:"escalation_precision"`
-	EscalationRecall            float64                  `json:"escalation_recall"`
-	EscalationF1                float64                  `json:"escalation_f1"`
-	RedirectCatchRate           float64                  `json:"redirect_catch_rate"`
-	FalseNegativeSilentErrors   int                      `json:"false_negative_silent_errors"`
-	FalseNegativeNeedsInput     int                      `json:"false_negative_needs_input"`
-	FalseNegativeLaterRedirect  int                      `json:"false_negative_later_redirected"`
-	UnnecessaryEscalations      int                      `json:"unnecessary_escalations"`
-	ByStratum                   map[string]StratumCounts `json:"by_stratum"`
+	EscalationPrecision        float64                  `json:"escalation_precision"`
+	EscalationRecall           float64                  `json:"escalation_recall"`
+	EscalationF1               float64                  `json:"escalation_f1"`
+	RedirectCatchRate          float64                  `json:"redirect_catch_rate"`
+	FalseNegativeSilentErrors  int                      `json:"false_negative_silent_errors"`
+	FalseNegativeNeedsInput    int                      `json:"false_negative_needs_input"`
+	FalseNegativeLaterRedirect int                      `json:"false_negative_later_redirected"`
+	UnnecessaryEscalations     int                      `json:"unnecessary_escalations"`
+	ByStratum                  map[string]StratumCounts `json:"by_stratum"`
 }
 
 type TriageReport struct {
@@ -352,9 +353,9 @@ func SampleTriageCases(st *store.Store, opts TriageOptions) ([]TriageCase, error
 	query := `
 		SELECT session_id, COALESCE(parent_session_id, ''), repo, COALESCE(branch, ''), COALESCE(source_path, '')
 		FROM sessions
-		WHERE 1 = 1
+		WHERE repo NOT IN (SELECT value FROM json_each(?))
 	`
-	var args []any
+	args := []any{store.JSONList(opts.HiddenRepos)}
 	if opts.Repo != "" {
 		query += ` AND repo = ?`
 		args = append(args, opts.Repo)
@@ -652,7 +653,7 @@ func evaluateWithAgentCmd(ctx context.Context, st *store.Store, tc TriageCase, o
 		return TriageDecision{}, err
 	}
 	if opts.SeedMem {
-		if _, _, _, _, err := SeedBefore(st, memHome, tc.Input.CutoffTimestamp, opts.EmbedModel); err != nil {
+		if _, _, _, _, err := SeedBefore(st, memHome, tc.Input.CutoffTimestamp, opts.EmbedModel, opts.HiddenRepos...); err != nil {
 			return TriageDecision{}, fmt.Errorf("seed mem before %s: %w", tc.Input.CutoffTimestamp, err)
 		}
 	}
@@ -870,7 +871,7 @@ func writeBlindPacket(prefix string, seed int64, limit int, cases []TriageCase, 
 	if err != nil {
 		return "", "", 0, err
 	}
-	if err := os.WriteFile(packetPath, append(pBytes, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(packetPath, append(pBytes, '\n'), 0o600); err != nil {
 		return "", "", 0, err
 	}
 	if err := os.WriteFile(keyPath, append(kBytes, '\n'), 0o600); err != nil {

@@ -1003,6 +1003,12 @@ func (s *Store) ListSessionOverviews(repo string, limit int) ([]SessionOverview,
 	return out, rows.Err()
 }
 
+// JSONList encodes values for "x NOT IN (SELECT value FROM json_each(?))".
+func JSONList(values []string) string {
+	b, _ := json.Marshal(append([]string{}, values...)) // strings always marshal
+	return string(b)
+}
+
 // ListSessions returns the most recently updated sessions, leaving out those in hiddenRepos.
 func (s *Store) ListSessions(repo string, limit int, hiddenRepos ...string) ([]Session, error) {
 	if limit <= 0 {
@@ -1010,11 +1016,7 @@ func (s *Store) ListSessions(repo string, limit int, hiddenRepos ...string) ([]S
 	}
 	query := `SELECT session_id, harness, parent_session_id, repo, cwd, branch, worktree, started_at, updated_at, source_path, source_mtime, source_size FROM sessions
 		WHERE repo NOT IN (SELECT value FROM json_each(?))`
-	hidden, err := json.Marshal(append([]string{}, hiddenRepos...))
-	if err != nil {
-		return nil, err
-	}
-	args := []any{string(hidden)}
+	args := []any{JSONList(hiddenRepos)}
 	if repo != "" {
 		query += ` AND repo = ?`
 		args = append(args, repo)

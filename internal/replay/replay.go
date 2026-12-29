@@ -27,16 +27,17 @@ type Candidate struct {
 }
 
 type RunOptions struct {
-	RepoDir    string
-	CommitSHA  string
-	SessionID  string
-	Prompt     string
-	AgentCmd   string // shell command template supporting {prompt}, {worktree}, {mem_home}, {mode}
-	VerifyCmd  string // optional verification command run inside worktree (e.g. "mise run test")
-	EmbedModel string
-	Trials     int
-	DryRun     bool
-	Keep       bool
+	HiddenRepos []string // left out of the seeded Ledger
+	RepoDir     string
+	CommitSHA   string
+	SessionID   string
+	Prompt      string
+	AgentCmd    string // shell command template supporting {prompt}, {worktree}, {mem_home}, {mode}
+	VerifyCmd   string // optional verification command run inside worktree (e.g. "mise run test")
+	EmbedModel  string
+	Trials      int
+	DryRun      bool
+	Keep        bool
 }
 
 type TrialResult struct {
@@ -137,8 +138,9 @@ func ListCandidates(st *store.Store, repoDir string, limit int) ([]Candidate, er
 	return cands, nil
 }
 
-// SeedBefore creates a temporally isolated mem.db at dstHome containing ONLY records strictly before cutoffTS.
-func SeedBefore(src *store.Store, dstHome, cutoffTS, embedModel string) (sessionsN, turnsN, judgmentsN, vecsN int, err error) {
+// SeedBefore creates a temporally isolated mem.db at dstHome containing ONLY records strictly before cutoffTS,
+// without hiddenRepos.
+func SeedBefore(src *store.Store, dstHome, cutoffTS, embedModel string, hiddenRepos ...string) (sessionsN, turnsN, judgmentsN, vecsN int, err error) {
 	dst, err := store.Open(dstHome)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -148,8 +150,8 @@ func SeedBefore(src *store.Store, dstHome, cutoffTS, embedModel string) (session
 	// 1. Copy sessions started before cutoffTS and their turns strictly before cutoffTS.
 	sRows, err := src.DB.Query(`
 		SELECT session_id, harness, COALESCE(parent_session_id,''), repo, cwd, branch, worktree, started_at, updated_at, source_path, source_mtime, source_size
-		FROM sessions WHERE started_at < ?
-	`, cutoffTS)
+		FROM sessions WHERE started_at < ? AND repo NOT IN (SELECT value FROM json_each(?))
+	`, cutoffTS, store.JSONList(hiddenRepos))
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -205,7 +207,12 @@ func SeedBefore(src *store.Store, dstHome, cutoffTS, embedModel string) (session
 	}
 
 	// 3. Copy manifests created strictly before cutoffTS.
-	mRows, err := src.DB.Query(`SELECT raw_json FROM manifests WHERE created_at < ? ORDER BY created_at ASC`, cutoffTS)
+	mRows, err := src.DB.Query(`
+		SELECT raw_json FROM manifests
+		WHERE created_at < ? AND session_id NOT IN (
+			SELECT session_id FROM sessions WHERE repo IN (SELECT value FROM json_each(?))
+		)
+		ORDER BY created_at ASC`, cutoffTS, store.JSONList(hiddenRepos))
 	if err == nil {
 		for mRows.Next() {
 			var raw string
@@ -283,7 +290,7 @@ func Run(ctx context.Context, src *store.Store, opts RunOptions) (*Report, error
 	}
 
 	seededBaseHome := filepath.Join(wsDir, "seeded-base")
-	sN, tN, jN, vN, err := SeedBefore(src, seededBaseHome, cutoffTS, opts.EmbedModel)
+	sN, tN, jN, vN, err := SeedBefore(src, seededBaseHome, cutoffTS, opts.EmbedModel, opts.HiddenRepos...)
 	if err != nil {
 		return nil, fmt.Errorf("seed replay mem.db: %w", err)
 	}

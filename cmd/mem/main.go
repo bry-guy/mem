@@ -1081,7 +1081,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 			Model:   cfg.Judge.TeacherMod,
 			APIKey:  cfg.Judge.TeacherKey,
 		}
-		cands, err := eval.FindDisagreements(context.Background(), st, localJ, teacherJ, *limit, *top)
+		cands, err := eval.FindDisagreements(context.Background(), st, localJ, teacherJ, *limit, *top, hiddenRepos(cfg)...)
 		if err != nil {
 			return err
 		}
@@ -1121,7 +1121,7 @@ func cmdEval(args []string, globalHome string, globalJSON bool, in io.Reader, ou
 		return nil
 
 	case "bootstrap-queries":
-		cands, err := eval.MineCandidateQueries(st, *top)
+		cands, err := eval.MineCandidateQueries(st, *top, hiddenRepos(cfg)...)
 		if err != nil {
 			return err
 		}
@@ -1192,6 +1192,11 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 		return err
 	}
 	defer st.Close()
+	for _, r := range []string{*repo, ingest.RepoOf(*repoDir)} {
+		if err := checkVisible(cfg, r); err != nil {
+			return err
+		}
+	}
 
 	switch sub {
 	case "list":
@@ -1213,16 +1218,17 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 
 	case "run":
 		rep, err := replay.Run(context.Background(), st, replay.RunOptions{
-			RepoDir:    *repoDir,
-			CommitSHA:  *commit,
-			SessionID:  *sessionID,
-			Prompt:     *prompt,
-			AgentCmd:   *agentCmd,
-			VerifyCmd:  *verifyCmd,
-			EmbedModel: cfg.Embedder.Model,
-			Trials:     *trials,
-			DryRun:     *dryRun,
-			Keep:       *keep,
+			HiddenRepos: hiddenRepos(cfg),
+			RepoDir:     *repoDir,
+			CommitSHA:   *commit,
+			SessionID:   *sessionID,
+			Prompt:      *prompt,
+			AgentCmd:    *agentCmd,
+			VerifyCmd:   *verifyCmd,
+			EmbedModel:  cfg.Embedder.Model,
+			Trials:      *trials,
+			DryRun:      *dryRun,
+			Keep:        *keep,
 		})
 		if err != nil {
 			return err
@@ -1250,6 +1256,7 @@ func cmdReplay(args []string, globalHome string, globalJSON bool, out io.Writer)
 
 	case "triage":
 		rep, err := replay.RunTriage(context.Background(), st, replay.TriageOptions{
+			HiddenRepos:   hiddenRepos(cfg),
 			PerStratum:    *perStratum,
 			Seed:          *seed,
 			Repo:          *repo,

@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -75,10 +74,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 		poolLimit = 30
 	}
 
-	hidden, err := json.Marshal(append([]string{}, opts.HiddenRepos...))
-	if err != nil {
-		return nil, err
-	}
+	hidden := store.JSONList(opts.HiddenRepos)
 
 	ftsRanks := make(map[string]int)
 	vecRanks := make(map[string]int)
@@ -96,7 +92,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 		rank := 0
 		for pass, expr := range []string{strings.ReplaceAll(ftsExpr, " OR ", " AND "), ftsExpr} {
 			q := `SELECT turn_id, snippet(turns_fts, 3, '', '', '…', 24) FROM turns_fts WHERE turns_fts MATCH ? AND repo NOT IN (SELECT value FROM json_each(?))`
-			args := []any{expr, string(hidden)}
+			args := []any{expr, hidden}
 			if opts.Repo != "" {
 				q += ` AND repo = ?`
 				args = append(args, opts.Repo)
@@ -124,7 +120,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 	// 2. Exact / substring file-path overlap
 	if opts.File != "" {
 		q := `SELECT turn_id FROM turns WHERE touched_files_json LIKE ? AND repo NOT IN (SELECT value FROM json_each(?))`
-		args := []any{"%" + opts.File + "%", string(hidden)}
+		args := []any{"%" + opts.File + "%", hidden}
 		if opts.Repo != "" {
 			q += ` AND repo = ?`
 			args = append(args, opts.Repo)
