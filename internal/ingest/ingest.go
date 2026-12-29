@@ -703,6 +703,9 @@ func readFirstParentLog(dir, repoName, kind string, refs ...string) []store.GitM
 	return merges
 }
 
+// RepoOf returns the repo name that a session started in dir is stored under.
+func RepoOf(dir string) string { return resolveGit(dir, map[string]gitInfo{}).Repo }
+
 func resolveGit(cwd string, cache map[string]gitInfo) gitInfo {
 	if cwd == "" {
 		return gitInfo{Repo: "unknown"}

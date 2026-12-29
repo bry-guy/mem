@@ -2,7 +2,9 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +28,8 @@ type Options struct {
 	Query           string
 	Repo            string
 	File            string
-	ExcludeSession  string // optional: exclude turns from the active session (used by auto-radar)
+	HiddenRepos     []string // optional: leave these repos out of the results
+	ExcludeSession  string   // optional: exclude turns from the active session (used by auto-radar)
 	Mode            Mode
 	Limit           int
 	MinScore        float64 // abstention threshold (used by auto-radar / eval)
@@ -72,6 +75,11 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 		poolLimit = 30
 	}
 
+	hidden, err := json.Marshal(append([]string{}, opts.HiddenRepos...))
+	if err != nil {
+		return nil, err
+	}
+
 	ftsRanks := make(map[string]int)
 	vecRanks := make(map[string]int)
 	// snippets holds the text around each hit's match: FTS5's snippet() for a word match, or the matched chunk for a
@@ -87,8 +95,8 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 	if ftsExpr != "" {
 		rank := 0
 		for pass, expr := range []string{strings.ReplaceAll(ftsExpr, " OR ", " AND "), ftsExpr} {
-			q := `SELECT turn_id, snippet(turns_fts, 3, '', '', '…', 24) FROM turns_fts WHERE turns_fts MATCH ?`
-			args := []any{expr}
+			q := `SELECT turn_id, snippet(turns_fts, 3, '', '', '…', 24) FROM turns_fts WHERE turns_fts MATCH ? AND repo NOT IN (SELECT value FROM json_each(?))`
+			args := []any{expr, string(hidden)}
 			if opts.Repo != "" {
 				q += ` AND repo = ?`
 				args = append(args, opts.Repo)
@@ -115,8 +123,8 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 
 	// 2. Exact / substring file-path overlap
 	if opts.File != "" {
-		q := `SELECT turn_id FROM turns WHERE touched_files_json LIKE ?`
-		args := []any{"%" + opts.File + "%"}
+		q := `SELECT turn_id FROM turns WHERE touched_files_json LIKE ? AND repo NOT IN (SELECT value FROM json_each(?))`
+		args := []any{"%" + opts.File + "%", string(hidden)}
 		if opts.Repo != "" {
 			q += ` AND repo = ?`
 			args = append(args, opts.Repo)
@@ -163,7 +171,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 						var tid, repo, chunkID string
 						var dist float64
 						if rows.Scan(&tid, &repo, &dist, &chunkID) == nil {
-							if opts.Repo != "" && repo != opts.Repo {
+							if (opts.Repo != "" && repo != opts.Repo) || slices.Contains(opts.HiddenRepos, repo) {
 								continue
 							}
 							if _, seen := vecRanks[tid]; seen {

@@ -80,7 +80,9 @@ func buckets(cfg config.SyncConfig) []string {
 		out = append(out, cfg.DefaultBucket)
 	}
 	for _, b := range cfg.Repos {
-		out = append(out, b)
+		if b != "" {
+			out = append(out, b)
+		}
 	}
 	sort.Strings(out)
 	return slices.Compact(out)

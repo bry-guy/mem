@@ -119,3 +119,60 @@ func TestParseFlagsAfterPositional(t *testing.T) {
 		t.Fatalf("limit=%d repo=%q args=%q", *limit, *repo, fs.Args())
 	}
 }
+
+func TestPrivateRepoIsReadableOnlyFromInside(t *testing.T) {
+	memHome, root := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(memHome, "config.json"), []byte(`{"private_repos":["finances"],
+		"sync":{"host":"mac","endpoint":"http://unused","default_bucket":"shared"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(memHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"finances", "app"} {
+		if err := os.MkdirAll(filepath.Join(root, repo), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertSessionAndTurns(store.Session{SessionID: repo + "-s", Harness: "pi", Repo: repo, StartedAt: "2026-12-26T00:00:00Z", UpdatedAt: "2026-12-26T00:00:00Z"},
+			[]store.Turn{{TurnID: repo + "-s:1", SessionID: repo + "-s", Role: "user", Timestamp: "2026-12-26T00:00:00Z", Text: "quarterly estimate for " + repo, TouchedFiles: []string{"estimate.md"}, Repo: repo}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = st.Close()
+	mem := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		err := run(append([]string{"--home", memHome}, args...), strings.NewReader(""), &out, &errBuf)
+		return out.String(), err
+	}
+	reads := [][]string{
+		{"search", "--mode", "fts", "quarterly estimate"},
+		{"search", "--mode", "fts", "--file", "estimate.md"},
+		{"radar", "--threshold", "0", "quarterly estimate"},
+		{"brief", "--active"},
+	}
+
+	t.Chdir(filepath.Join(root, "app"))
+	for _, args := range reads {
+		out, err := mem(args...)
+		if err != nil || strings.Contains(out, "finances") || !strings.Contains(out, "app") {
+			t.Errorf("from app, mem %v = %q, %v; want only app", args, out, err)
+		}
+	}
+	for _, args := range [][]string{{"show", "finances-s:1"}, {"brief", "finances-s"}, {"search", "--repo", "finances", "estimate"}, {"brief", "--active", "--repo", "finances"}} {
+		if out, err := mem(args...); err == nil || out != "" {
+			t.Errorf("from app, mem %v = %q, want a refusal", args, out)
+		}
+	}
+	plan, err := mem("sync", "push", "--dry-run")
+	if err != nil || strings.Contains(plan, "finances") || !strings.Contains(plan, "app") {
+		t.Errorf("sync plan = %q, %v; a private repo must not reach the default bucket", plan, err)
+	}
+
+	t.Chdir(filepath.Join(root, "finances"))
+	for _, args := range append(reads, []string{"show", "finances-s:1"}, []string{"brief", "finances-s"}) {
+		if out, err := mem(args...); err != nil || !strings.Contains(out, "finances") {
+			t.Errorf("from finances, mem %v = %q, %v; want its own history", args, out, err)
+		}
+	}
+}

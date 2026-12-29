@@ -1003,14 +1003,20 @@ func (s *Store) ListSessionOverviews(repo string, limit int) ([]SessionOverview,
 	return out, rows.Err()
 }
 
-func (s *Store) ListSessions(repo string, limit int) ([]Session, error) {
+// ListSessions returns the most recently updated sessions, leaving out those in hiddenRepos.
+func (s *Store) ListSessions(repo string, limit int, hiddenRepos ...string) ([]Session, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	query := `SELECT session_id, harness, parent_session_id, repo, cwd, branch, worktree, started_at, updated_at, source_path, source_mtime, source_size FROM sessions`
-	var args []any
+	query := `SELECT session_id, harness, parent_session_id, repo, cwd, branch, worktree, started_at, updated_at, source_path, source_mtime, source_size FROM sessions
+		WHERE repo NOT IN (SELECT value FROM json_each(?))`
+	hidden, err := json.Marshal(append([]string{}, hiddenRepos...))
+	if err != nil {
+		return nil, err
+	}
+	args := []any{string(hidden)}
 	if repo != "" {
-		query += ` WHERE repo = ?`
+		query += ` AND repo = ?`
 		args = append(args, repo)
 	}
 	query += ` ORDER BY updated_at DESC LIMIT ?`

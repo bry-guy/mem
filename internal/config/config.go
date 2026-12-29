@@ -19,6 +19,9 @@ type Config struct {
 	Embedder  EmbedderConfig `json:"embedder"`
 	Radar     RadarConfig    `json:"radar"`
 	Sync      SyncConfig     `json:"sync,omitzero"`
+	// PrivateRepos can be searched and read only from inside the same repo, and are never uploaded to
+	// Sync.DefaultBucket.
+	PrivateRepos []string `json:"private_repos,omitempty"`
 }
 
 const (
@@ -84,7 +87,7 @@ type SyncConfig struct {
 	// DefaultBucket gets every session whose repo is not in Repos, so an unlisted repo is never shared by accident.
 	// When it is empty those sessions stay on this machine.
 	DefaultBucket string            `json:"default_bucket,omitempty"`
-	Repos         map[string]string `json:"repos,omitempty"` // repo name -> bucket
+	Repos         map[string]string `json:"repos,omitempty"` // repo name -> bucket; "" keeps the repo on this machine
 	Pull          []string          `json:"pull,omitempty"`  // extra buckets to read only
 
 	// CredentialsFile holds {"access_key_id": ..., "secret_access_key": ...}, so hooks work without a login shell's
@@ -176,6 +179,14 @@ func Load(homeOverride string) (*Config, error) {
 			return nil, err
 		}
 		cfg.HomeDir = home
+	}
+	for _, r := range cfg.PrivateRepos {
+		if _, listed := cfg.Sync.Repos[r]; !listed {
+			if cfg.Sync.Repos == nil {
+				cfg.Sync.Repos = map[string]string{}
+			}
+			cfg.Sync.Repos[r] = ""
+		}
 	}
 
 	applyEnv(cfg)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,6 +117,31 @@ func openStore(homeOverride string) (*config.Config, *store.Store, error) {
 	return cfg, st, nil
 }
 
+// hiddenRepos returns the private repos that the current directory is not part of.
+func hiddenRepos(cfg *config.Config) []string {
+	if len(cfg.PrivateRepos) == 0 {
+		return nil
+	}
+	here := ""
+	if wd, err := os.Getwd(); err == nil {
+		here = ingest.RepoOf(wd)
+	}
+	var out []string
+	for _, r := range cfg.PrivateRepos {
+		if r != here {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func checkVisible(cfg *config.Config, repo string) error {
+	if slices.Contains(hiddenRepos(cfg), repo) {
+		return fmt.Errorf("%s is a private repo: its history can only be read from inside it", repo)
+	}
+	return nil
+}
+
 func cmdIngest(args []string, globalHome string, globalJSON bool, out io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	home := fs.String("home", globalHome, "mem data dir")
@@ -190,6 +216,16 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	sessionID := ""
 	if !*active && fs.NArg() > 0 {
 		sessionID = fs.Arg(0)
+		if sess, err := st.GetSession(sessionID); err != nil {
+			return err
+		} else if sess != nil {
+			if err := checkVisible(cfg, sess.Repo); err != nil {
+				return err
+			}
+		}
+	}
+	if err := checkVisible(cfg, *repo); err != nil {
+		return err
 	}
 	schemaSel := *schema
 	if schemaSel == "" {
@@ -199,6 +235,7 @@ func cmdBrief(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	brief, err := manifest.BuildBriefWithOptions(st, manifest.BriefOptions{
 		SessionID:       sessionID,
 		Repo:            *repo,
+		HiddenRepos:     hiddenRepos(cfg),
 		Limit:           *limit,
 		Schema:          schemaSel,
 		PreferredSchema: judge.SchemaHash(),
@@ -300,6 +337,9 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 		return err
 	}
 	defer st.Close()
+	if err := checkVisible(cfg, *repo); err != nil {
+		return err
+	}
 	pullForRead(cfg, st)
 
 	var emb embed.Embedder
@@ -315,6 +355,7 @@ func cmdSearch(args []string, globalHome string, globalJSON bool, out io.Writer)
 	hits, err := search.Run(context.Background(), st, search.Options{
 		Query:           query,
 		Repo:            *repo,
+		HiddenRepos:     hiddenRepos(cfg),
 		File:            *file,
 		Mode:            search.Mode(*modeStr),
 		Limit:           *limit,
@@ -416,6 +457,7 @@ func cmdRadar(args []string, globalHome string, globalJSON bool, out io.Writer) 
 	hits, err := search.Run(ctx, st, search.Options{
 		Query:           query,
 		Repo:            *repo,
+		HiddenRepos:     hiddenRepos(cfg),
 		File:            *file,
 		ExcludeSession:  *excludeSession,
 		Mode:            search.ModeFull,
@@ -469,7 +511,7 @@ func cmdShow(args []string, globalHome string, globalJSON bool, out io.Writer) e
 	}
 	turnID := fs.Arg(0)
 
-	_, st, err := openStore(*home)
+	cfg, st, err := openStore(*home)
 	if err != nil {
 		return err
 	}
@@ -481,6 +523,9 @@ func cmdShow(args []string, globalHome string, globalJSON bool, out io.Writer) e
 	}
 	if t == nil {
 		return fmt.Errorf("turn not found: %s", turnID)
+	}
+	if err := checkVisible(cfg, t.Repo); err != nil {
+		return err
 	}
 
 	// Log every mem show hydration call to telemetry (Checkpoint v4 context-hygiene alarm).
