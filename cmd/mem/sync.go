@@ -25,6 +25,9 @@ const (
 )
 
 func cmdSync(args []string, globalHome string, globalJSON bool, out io.Writer) error {
+	if len(args) > 0 && args[0] == "move" {
+		return cmdSyncMove(args[1:], globalHome, globalJSON, out)
+	}
 	action := "both"
 	if len(args) > 0 && (args[0] == "push" || args[0] == "pull" || args[0] == "status") {
 		action, args = args[0], args[1:]
@@ -39,7 +42,7 @@ func cmdSync(args []string, globalHome string, globalJSON bool, out io.Writer) e
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("usage: mem sync [push|pull|status] [flags]")
+		return fmt.Errorf("usage: mem sync [push|pull|status|move] [flags]")
 	}
 	cfg, st, err := openStore(*home)
 	if err != nil {
@@ -78,6 +81,74 @@ func cmdSync(args []string, globalHome string, globalJSON bool, out io.Writer) e
 		return writeJSON(out, res)
 	}
 	fmt.Fprintf(out, "Synced: %d batches uploaded, %d turns received.\n", res.BatchesUploaded, res.TurnsReceived)
+	return nil
+}
+
+// cmdSyncMove shares sessions that were already pushed to another bucket.
+func cmdSyncMove(args []string, globalHome string, globalJSON bool, out io.Writer) error {
+	fs := flag.NewFlagSet("sync move", flag.ContinueOnError)
+	home := fs.String("home", globalHome, "mem data dir")
+	asJSON := fs.Bool("json", globalJSON, "JSON output")
+	to := fs.String("to", "", "bucket to move sessions to; it must be in this machine's sync config")
+	yes := fs.Bool("yes", false, "move and upload; without it, only show what would move")
+	timeout := fs.Duration("timeout", 30*time.Minute, "give up after this long")
+	var repos, sessions []string
+	fs.Func("repo", "move every session of this repo (repeatable)", func(v string) error { repos = append(repos, v); return nil })
+	fs.Func("session", "move one session, by id or unique prefix (repeatable)", func(v string) error { sessions = append(sessions, v); return nil })
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 || *to == "" {
+		return errors.New("usage: mem sync move --to <bucket> (--repo <repo> | --session <id>)... [--yes]")
+	}
+	cfg, st, err := openStore(*home)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	s := &memsync.Syncer{St: st, Cfg: cfg.Sync, VecModel: cfg.Embedder.Model}
+	ids, plan, err := s.PlanMove(*to, repos, sessions)
+	if err != nil {
+		return err
+	}
+
+	res := syncResult{}
+	moved := *yes && len(ids) > 0
+	if moved {
+		dir := filepath.Join(cfg.HomeDir, "sync")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		// A push that is already running would record these turns as sent after sending them to the old bucket.
+		if _, err := withRefreshLock(filepath.Join(dir, "lock"), true, func(*os.File) error { return st.MoveSessions(*to, ids) }); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		if res, _, err = runSync(ctx, cfg, st, true, false, false, true); err != nil {
+			return fmt.Errorf("moved %d sessions, but the upload didn't finish; the next mem sync retries it: %w", len(ids), err)
+		}
+	}
+	if *asJSON {
+		return writeJSON(out, map[string]any{"to": *to, "moved": moved, "sessions": ids, "plan": plan, "batches_uploaded": res.BatchesUploaded})
+	}
+	if len(ids) == 0 {
+		fmt.Fprintf(out, "Nothing to move: those sessions are already in %s.\n", *to)
+		return nil
+	}
+	fmt.Fprintf(out, "%-18s %-24s %9s %8s %9s\n", "FROM", "REPO", "SESSIONS", "TURNS", "REDACTED")
+	for _, r := range plan {
+		from := r.From
+		if from == "" {
+			from = "(not sent yet)"
+		}
+		fmt.Fprintf(out, "%-18s %-24s %9d %8d %9d\n", from, r.Repo, r.Sessions, r.Turns, r.Redacted)
+	}
+	if !moved {
+		fmt.Fprintf(out, "Nothing moved. Add --yes to move %d sessions to %s. Machines that pull them keep their copies, so sharing can't be undone.\n", len(ids), *to)
+		return nil
+	}
+	fmt.Fprintf(out, "Moved %d sessions to %s (%d batches uploaded). Copies already in the old bucket stay there.\n", len(ids), *to, res.BatchesUploaded)
 	return nil
 }
 

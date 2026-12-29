@@ -191,6 +191,98 @@ func (s *Syncer) Plan() ([]PlanRow, error) {
 	return out, nil
 }
 
+// MoveRow counts what a move would send from one repo that is in one bucket now. From is "" for sessions never pushed.
+type MoveRow struct {
+	From     string `json:"from"`
+	Repo     string `json:"repo"`
+	Sessions int    `json:"sessions"`
+	Turns    int    `json:"turns"`
+	Redacted int    `json:"redacted"`
+}
+
+// PlanMove selects this machine's sessions by repo or session id (or unique id prefix) that aren't in bucket to yet.
+func (s *Syncer) PlanMove(to string, repos, sessions []string) (ids []string, plan []MoveRow, err error) {
+	if err := validate(s.Cfg); err != nil {
+		return nil, nil, err
+	}
+	if !slices.Contains(buckets(s.Cfg), to) {
+		return nil, nil, fmt.Errorf("bucket %q is not in this machine's sync config (have %s)", to, strings.Join(buckets(s.Cfg), ", "))
+	}
+	if len(repos) == 0 && len(sessions) == 0 {
+		return nil, nil, errors.New("name at least one repo or session to move")
+	}
+	local, err := s.St.LocalSessionRepos()
+	if err != nil {
+		return nil, nil, err
+	}
+	routes, err := s.St.SyncRoutes()
+	if err != nil {
+		return nil, nil, err
+	}
+	picked := map[string]bool{}
+	pick := func(what string, match func(id, repo string) bool) (n int, err error) {
+		for id, repo := range local {
+			if match(id, repo) {
+				picked[id] = true
+				n++
+			}
+		}
+		if n == 0 {
+			return 0, fmt.Errorf("no session on this machine matches %s", what)
+		}
+		return n, nil
+	}
+	for _, r := range repos {
+		if _, err := pick("repo "+strconv.Quote(r), func(_, repo string) bool { return repo == r }); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, want := range sessions {
+		if _, ok := local[want]; ok {
+			picked[want] = true
+			continue
+		}
+		n, err := pick("session "+strconv.Quote(want), func(id, _ string) bool { return want != "" && strings.HasPrefix(id, want) })
+		if err != nil {
+			return nil, nil, err
+		}
+		if n > 1 {
+			return nil, nil, fmt.Errorf("session %q matches %d sessions; use more of the id", want, n)
+		}
+	}
+
+	rows := map[[2]string]*MoveRow{}
+	for _, id := range sortedKeys(picked) {
+		if routes[id] == to {
+			continue
+		}
+		ids = append(ids, id)
+		k := [2]string{routes[id], local[id]}
+		if rows[k] == nil {
+			rows[k] = &MoveRow{From: routes[id], Repo: local[id]}
+		}
+		turns, err := s.St.GetSessionTurns(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows[k].Sessions++
+		rows[k].Turns += len(turns)
+		for i := range turns {
+			rows[k].Redacted += redactTurn(&turns[i])
+		}
+	}
+	for _, r := range rows {
+		plan = append(plan, *r)
+	}
+	sort.Slice(plan, func(i, j int) bool {
+		if plan[i].Repo != plan[j].Repo {
+			return plan[i].Repo < plan[j].Repo
+		}
+		return plan[i].From < plan[j].From
+	})
+	return ids, plan, nil
+}
+
 // Push queues changed items as batch files on disk, then uploads the queue in order. A batch keeps its name and bytes
 // until it is uploaded, so retrying after an unclear failure can only write the same object again.
 func (s *Syncer) Push(ctx context.Context) (sent int, err error) {
