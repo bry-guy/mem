@@ -107,6 +107,44 @@ func TestUnrelatedLaterSupersessionDoesNotPenalizeEarlierTopic(t *testing.T) {
 	}
 }
 
+func TestLongRangeLooseMatchSupersessionDoesNotPenalizeEarlierMatch(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Both turns share a query keyword ("embedding") so both enter the candidate pool,
+	// but the later turn is days/hundreds of turns away on a different topic.
+	t1Text := "Keep local embedding server RAM low with sleep idle seconds"
+	t2Text := "Stop prompting 1Password during embedding bucket rename"
+	_ = st.UpsertSessionAndTurns(store.Session{
+		SessionID: "s-multiweek", Harness: "pi", Repo: "mem", StartedAt: "2026-12-15T10:00:00Z", UpdatedAt: "2026-12-29T10:00:00Z",
+	}, []store.Turn{
+		{TurnID: "s-multiweek:ram", SessionID: "s-multiweek", Seq: 100, Role: "assistant", Timestamp: "2026-12-15T10:00:00Z", Text: t1Text, ProseText: prose.Strip(t1Text), ProseHash: prose.Hash(prose.Strip(t1Text)), Repo: "mem"},
+		{TurnID: "s-multiweek:bucket", SessionID: "s-multiweek", Seq: 550, Role: "assistant", Timestamp: "2026-12-29T10:00:00Z", Text: t2Text, ProseText: prose.Strip(t2Text), ProseHash: prose.Hash(prose.Strip(t2Text)), Repo: "mem"},
+	})
+	_ = st.AppendJudgments([]store.Judgment{
+		{SessionID: "s-multiweek", TurnID: "s-multiweek:bucket", QuestionID: "supersedes_prior", ScalarValue: 0.92, Confidence: 0.92, Probs: map[string]float64{"yes": 0.92}, Model: "m", SchemaHash: "3.0.0:abc", JudgedAt: "2026-12-29T10:01:00Z"},
+	}, false)
+
+	hits, err := Run(context.Background(), st, Options{
+		Query: "local embedding server RAM low",
+		Repo:  "mem",
+		Mode:  ModeFull,
+		Limit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 || hits[0].TurnID != "s-multiweek:ram" {
+		t.Fatalf("expected ram hit first, got %+v", hits)
+	}
+	if hits[0].Superseded {
+		t.Fatalf("days-later turn must not supersede earlier topic: %+v", hits[0])
+	}
+}
+
 func TestHitSnippetShowsMatchedChunk(t *testing.T) {
 	long := strings.Repeat("filler words here ", 300) + "the sqlite-vec chunk join"
 	tr := &store.Turn{TurnID: "s1:t2", Text: long, ProseText: prose.Strip(long)}

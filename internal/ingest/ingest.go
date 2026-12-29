@@ -637,6 +637,25 @@ func ParseClaudeFile(path string, gitCache map[string]gitInfo) (store.Session, [
 	return sess, turns, nil
 }
 
+// SyncRepoGitMerges resolves the git repository containing dir and upserts its first-parent merges.
+func SyncRepoGitMerges(st *store.Store, dir string) (string, int, error) {
+	if dir == "" {
+		return "", 0, nil
+	}
+	gi := resolveGit(dir, map[string]gitInfo{})
+	if gi.Root == "" || gi.Repo == "" {
+		return "", 0, nil
+	}
+	merges := CollectGitMerges(gi.Root, gi.Repo)
+	if len(merges) == 0 {
+		return gi.Repo, 0, nil
+	}
+	if err := st.UpsertGitMerges(merges); err != nil {
+		return gi.Repo, 0, err
+	}
+	return gi.Repo, len(merges), nil
+}
+
 // CollectGitMerges snapshots git log --first-parent on main/master (and demo if present).
 func CollectGitMerges(repoDir, repoName string) []store.GitMerge {
 	var out []store.GitMerge

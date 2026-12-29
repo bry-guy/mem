@@ -132,11 +132,13 @@ export default function (pi: ExtensionAPI) {
 			limit: Type.Optional(Type.Number({ description: "Maximum results (default 10)." })),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
+			const meta = getSessionMeta(ctx);
 			const args = ["search", "--json"];
 			if (params.repo) args.push("--repo", params.repo);
 			if (params.file) args.push("--file", params.file);
 			if (params.mode) args.push("--mode", params.mode);
 			if (params.limit) args.push("--limit", String(params.limit));
+			if (meta.sessionId) args.push("--session", meta.sessionId);
 			args.push(params.query);
 			const { stdout } = await runMem(args, { cwd: ctx.cwd, signal });
 			return { content: [{ type: "text", text: stdout.trim() }], details: {} };
@@ -228,17 +230,18 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", (_event, ctx) => refreshSession(ctx));
 	pi.on("agent_settled", (_event, ctx) => refreshSession(ctx, true));
 
-	// Phase 3 Auto-Radar: on by default (opt-out via MEM_RADAR=0 or radar.enabled=false), capped at 1s, silent below abstention threshold.
+	// Phase 3 Auto-Radar: on by default (opt-out via MEM_RADAR=0 or radar.enabled=false), silent below abstention threshold.
+	// Outer process timeout has headroom over --timeout so mem can fall back to FTS and record telemetry cleanly.
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (process.env.MEM_RADAR === "0" || process.env.MEM_RADAR === "false") return;
 		if (event.messageType !== "user" || !event.prompt || event.prompt.trim().length < 12) return;
 		const meta = getSessionMeta(ctx);
-		const args = ["radar", "--timeout", "1s"];
+		const args = ["radar", "--timeout", "1500ms"];
 		if (meta.repo) args.push("--repo", meta.repo);
 		if (meta.sessionId) args.push("--exclude-session", meta.sessionId);
 		args.push(event.prompt.slice(0, 400));
 		try {
-			const { stdout } = await runMem(args, { cwd: ctx.cwd, timeoutMs: 1000 });
+			const { stdout } = await runMem(args, { cwd: ctx.cwd, timeoutMs: 2000 });
 			const lines = stdout.trim();
 			if (!lines) return;
 			return {

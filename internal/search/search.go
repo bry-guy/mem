@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"sort"
@@ -32,6 +33,7 @@ type Options struct {
 	Mode            Mode
 	Limit           int
 	MinScore        float64 // abstention threshold (used by auto-radar / eval)
+	MaxVecDist      float64 // optional L2 distance cutoff override (0 = auto-calibrated from store)
 	Embedder        embed.Embedder
 	EmbedTimeout    time.Duration        // optional: give up on the query embedding after this long and use word search alone
 	JudgeModel      string               // optional: isolate judgments to one model for fair A/B eval comparisons
@@ -152,15 +154,29 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			vecs, err := opts.Embedder.Embed(embedCtx, []string{qProse})
 			if err == nil && len(vecs) == 1 && len(vecs[0]) > 0 {
 				qBlob := store.PackFloat32s(vecs[0])
-				// Rows are chunks of turns (store.ChunkID); a turn ranks by its nearest chunk. Twice the pool leaves room
-				// for turns with several matching chunks.
-				rows, err := st.DB.Query(`
-					SELECT t.turn_id, t.repo, v.distance, v.chunk_id
-					FROM turns_vec v
-					JOIN turns t ON t.turn_id = substr(v.chunk_id, 1, instr(v.chunk_id, '#') - 1)
-					WHERE v.embedding MATCH ? AND k = ?
-					ORDER BY v.distance ASC
-				`, qBlob, min(poolLimit*2, 4096))
+				maxDist := opts.MaxVecDist
+				if maxDist <= 0 {
+					maxDist = st.VecDistCutoff()
+				}
+				// Rows are chunks of turns (store.ChunkID), partitioned by repo; a turn ranks by its nearest chunk.
+				// Twice the pool leaves room for turns with several matching chunks.
+				k := min(poolLimit*2, 4096)
+				var rows *sql.Rows
+				if opts.Repo != "" {
+					rows, err = st.DB.Query(`
+						SELECT substr(v.chunk_id, 1, instr(v.chunk_id, '#') - 1), v.repo, v.distance, v.chunk_id
+						FROM turns_vec v
+						WHERE v.repo = ? AND v.embedding MATCH ? AND k = ?
+						ORDER BY v.distance ASC
+					`, opts.Repo, qBlob, k)
+				} else {
+					rows, err = st.DB.Query(`
+						SELECT substr(v.chunk_id, 1, instr(v.chunk_id, '#') - 1), v.repo, v.distance, v.chunk_id
+						FROM turns_vec v
+						WHERE v.embedding MATCH ? AND k = ?
+						ORDER BY v.distance ASC
+					`, qBlob, k)
+				}
 				if err == nil {
 					rank := 0
 					for rows.Next() {
@@ -173,8 +189,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 							if _, seen := vecRanks[tid]; seen {
 								continue
 							}
-							// Cosine/L2 distance cutoff prevents unrelated vectors from leaking into abstention queries.
-							if dist > 1.35 {
+							if dist > maxDist {
 								continue
 							}
 							rank++
@@ -293,31 +308,51 @@ func Run(ctx context.Context, st *store.Store, opts Options) ([]Hit, error) {
 			c.hit.Score *= mult
 		}
 
-		// Supersession suppression: if a later turn in the same session that ALSO matched this query
-		// has supersedes_prior >= threshold, penalize earlier matching candidates in that session so
-		// current decisions outrank stale ones without letting unrelated late turns in long sessions
-		// penalize earlier topics (and avoiding N+1 per-session DB scans).
+		// Supersession suppression: if a later turn in the same session and conversation window
+		// (within 80 turns and 24h) is a strong match to this query and has supersedes_prior >= threshold,
+		// penalize earlier matching candidates in that window so current decisions outrank stale ones
+		// without letting unrelated turns days later in multi-week sessions crush earlier topics.
+		const (
+			maxSupersedeSeqGap = 80
+			maxSupersedeAge    = 24 * time.Hour
+			maxSupersedeRank   = 15
+		)
 		supThresh := threshFor("supersedes_prior")
 		for _, list := range bySession {
 			if len(list) < 2 {
 				continue
 			}
-			var latestSupersedeSeq int
-			var latestSupersedeID string
+			var sups []*candidate
 			for _, c := range list {
-				if c.judgments["supersedes_prior"] >= supThresh && c.turn.Seq > latestSupersedeSeq {
-					latestSupersedeSeq = c.turn.Seq
-					latestSupersedeID = c.turn.TurnID
+				strongMatch := (c.hit.FTSRank > 0 && c.hit.FTSRank <= maxSupersedeRank) ||
+					(c.hit.VecRank > 0 && c.hit.VecRank <= maxSupersedeRank)
+				if c.judgments["supersedes_prior"] >= supThresh && strongMatch {
+					sups = append(sups, c)
 				}
 			}
-			if latestSupersedeID == "" {
+			if len(sups) == 0 {
 				continue
 			}
-			for _, c := range list {
-				if c.turn.Seq < latestSupersedeSeq {
-					c.hit.Superseded = true
-					c.hit.SupersededBy = latestSupersedeID
-					c.hit.Score *= 0.40
+			for _, e := range list {
+				eTime, errE := time.Parse(time.RFC3339, e.turn.Timestamp)
+				var best *candidate
+				for _, s := range sups {
+					if s.turn.Seq <= e.turn.Seq || s.turn.Seq-e.turn.Seq > maxSupersedeSeqGap {
+						continue
+					}
+					if errE == nil {
+						if sTime, errS := time.Parse(time.RFC3339, s.turn.Timestamp); errS == nil && sTime.Sub(eTime) > maxSupersedeAge {
+							continue
+						}
+					}
+					if best == nil || s.turn.Seq > best.turn.Seq {
+						best = s
+					}
+				}
+				if best != nil {
+					e.hit.Superseded = true
+					e.hit.SupersededBy = best.turn.TurnID
+					e.hit.Score *= 0.40
 				}
 			}
 		}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -373,7 +376,10 @@ func (s *Store) SetMeta(key, value string) error {
 }
 
 // vecLayout names how turns_vec keys its rows. A table built with another layout (or none recorded) is rebuilt.
-const vecLayout = "chunk-v1"
+const vecLayout = "chunk-repo-v2"
+
+// DefaultMaxVecDist is the conservative fallback L2 distance cutoff when too few cached vectors exist to calibrate.
+const DefaultMaxVecDist = 1.35
 
 // ChunkID keys the vector of chunk i of a turn's prose (prose.Chunks) in turns_vec. Keys use the turn id, not the
 // turns rowid, because re-ingesting a session gives its turns new rowids.
@@ -400,7 +406,9 @@ func (s *Store) EnsureVecTable(modelID string, dims int) (bool, error) {
 	if _, err := s.DB.Exec(`DROP TABLE IF EXISTS turns_vec`); err != nil {
 		return false, fmt.Errorf("drop turns_vec: %w", err)
 	}
-	ddl := fmt.Sprintf(`CREATE VIRTUAL TABLE turns_vec USING vec0(chunk_id TEXT PRIMARY KEY, embedding float[%d])`, dims)
+	// Partition by repo so repo-scoped search/radar scans only that repo's chunks, with chunk_size=64 to keep
+	// per-repo storage compact and avoid large tombstone chunks.
+	ddl := fmt.Sprintf(`CREATE VIRTUAL TABLE turns_vec USING vec0(chunk_id TEXT PRIMARY KEY, repo TEXT partition key, embedding float[%d], chunk_size=64)`, dims)
 	if _, err := s.DB.Exec(ddl); err != nil {
 		return false, fmt.Errorf("create turns_vec: %w", err)
 	}
@@ -409,6 +417,7 @@ func (s *Store) EnsureVecTable(modelID string, dims int) (bool, error) {
 			return false, err
 		}
 	}
+	_, _ = s.DB.Exec(`DELETE FROM meta WHERE key IN ('vec_dist_cutoff', 'vec_dist_cutoff_model')`)
 	return true, nil
 }
 
@@ -577,24 +586,43 @@ func (s *Store) PutVecCache(contentHash, modelID string, vec []float32) error {
 }
 
 // ReplaceTurnVecs sets each turn's chunk vectors in turns_vec, in order, and removes any chunks a turn had beyond its
-// new count. A turn's chunks are always written as one complete set, so its keys run from #0 with no gaps.
+// new count. Unchanged turns are skipped so repeated refreshes do not leave sqlite-vec chunk tombstones behind.
 func (s *Store) ReplaceTurnVecs(byTurn map[string][][]float32) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	getRepo, err := tx.Prepare(`SELECT repo FROM turns WHERE turn_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer getRepo.Close()
+	getExisting, err := tx.Prepare(`SELECT repo, embedding FROM turns_vec WHERE chunk_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer getExisting.Close()
 	del, err := tx.Prepare(`DELETE FROM turns_vec WHERE chunk_id = ?`)
 	if err != nil {
 		return err
 	}
 	defer del.Close()
-	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, embedding) VALUES(?, ?)`)
+	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, repo, embedding) VALUES(?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer ins.Close()
 	for turnID, vecs := range byTurn {
+		var repo string
+		_ = getRepo.QueryRow(turnID).Scan(&repo)
+		packed := make([][]byte, len(vecs))
+		for i, v := range vecs {
+			packed[i] = PackFloat32s(v)
+		}
+		if turnVecsUnchanged(getExisting, turnID, repo, packed) {
+			continue
+		}
 		for i := 0; ; i++ {
 			r, err := del.Exec(ChunkID(turnID, i))
 			if err != nil {
@@ -604,13 +632,29 @@ func (s *Store) ReplaceTurnVecs(byTurn map[string][][]float32) error {
 				break
 			}
 		}
-		for i, v := range vecs {
-			if _, err := ins.Exec(ChunkID(turnID, i), PackFloat32s(v)); err != nil {
+		for i, b := range packed {
+			if _, err := ins.Exec(ChunkID(turnID, i), repo, b); err != nil {
 				return err
 			}
 		}
 	}
 	return tx.Commit()
+}
+
+func turnVecsUnchanged(getExisting *sql.Stmt, turnID, repo string, packed [][]byte) bool {
+	for i, want := range packed {
+		var gotRepo string
+		var gotBlob []byte
+		if err := getExisting.QueryRow(ChunkID(turnID, i)).Scan(&gotRepo, &gotBlob); err != nil {
+			return false
+		}
+		if gotRepo != repo || !bytes.Equal(gotBlob, want) {
+			return false
+		}
+	}
+	var extraRepo string
+	var extraBlob []byte
+	return getExisting.QueryRow(ChunkID(turnID, len(packed))).Scan(&extraRepo, &extraBlob) == sql.ErrNoRows
 }
 
 // HydrateVecFromCache rebuilds turns_vec for the given model from vec_cache without calling the embedder, and returns
@@ -627,22 +671,23 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 	if _, err := s.EnsureVecTable(modelID, dims); err != nil {
 		return 0, err
 	}
-	rows, err := s.DB.Query(`SELECT turn_id, text FROM turns WHERE prose_hash != ''`)
+	rows, err := s.DB.Query(`SELECT turn_id, repo, text FROM turns WHERE prose_hash != ''`)
 	if err != nil {
 		return 0, err
 	}
 	type item struct {
 		turnID string
+		repo   string
 		hashes []string
 	}
 	var items []item
 	for rows.Next() {
-		var turnID, text string
-		if err := rows.Scan(&turnID, &text); err != nil {
+		var turnID, repo, text string
+		if err := rows.Scan(&turnID, &repo, &text); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
-		it := item{turnID: turnID}
+		it := item{turnID: turnID, repo: repo}
 		for _, c := range prose.Chunks(text) {
 			it.hashes = append(it.hashes, prose.Hash(c))
 		}
@@ -666,7 +711,7 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 		return 0, err
 	}
 	defer get.Close()
-	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, embedding) VALUES(?, ?)`)
+	ins, err := tx.Prepare(`INSERT INTO turns_vec(chunk_id, repo, embedding) VALUES(?, ?, ?)`)
 	if err != nil {
 		return 0, err
 	}
@@ -687,7 +732,7 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 			continue
 		}
 		for i, b := range blobs {
-			if _, err := ins.Exec(ChunkID(it.turnID, i), b); err != nil {
+			if _, err := ins.Exec(ChunkID(it.turnID, i), it.repo, b); err != nil {
 				return 0, err
 			}
 		}
@@ -695,6 +740,99 @@ func (s *Store) HydrateVecFromCache(modelID string) (int, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	_, _ = s.CalibrateVecDistCutoff(modelID)
+	return n, nil
+}
+
+// CalibrateVecDistCutoff estimates the median pairwise L2 distance between random cached vectors for modelID
+// and caches 0.98 * median (clamped to [0.60, DefaultMaxVecDist]) in meta. When fewer than 50 vectors exist,
+// it falls back to DefaultMaxVecDist without narrowing the cutoff.
+func (s *Store) CalibrateVecDistCutoff(modelID string) (float64, error) {
+	if modelID == "" {
+		return DefaultMaxVecDist, nil
+	}
+	rows, err := s.DB.Query(`SELECT vec FROM vec_cache WHERE model_id = ? ORDER BY content_hash LIMIT 80`, modelID)
+	if err != nil {
+		return DefaultMaxVecDist, err
+	}
+	var vecs [][]float32
+	for rows.Next() {
+		var b []byte
+		if rows.Scan(&b) == nil && len(b) >= 4 && len(b)%4 == 0 {
+			vecs = append(vecs, UnpackFloat32s(b))
+		}
+	}
+	_ = rows.Close()
+	if len(vecs) < 50 {
+		return DefaultMaxVecDist, nil
+	}
+	dists := make([]float64, 0, len(vecs)*(len(vecs)-1)/2)
+	for i := range vecs {
+		vi := vecs[i]
+		for j := i + 1; j < len(vecs); j++ {
+			vj := vecs[j]
+			if len(vi) != len(vj) {
+				continue
+			}
+			var sum float64
+			for k := range vi {
+				d := float64(vi[k] - vj[k])
+				sum += d * d
+			}
+			dists = append(dists, math.Sqrt(sum))
+		}
+	}
+	if len(dists) == 0 {
+		return DefaultMaxVecDist, nil
+	}
+	sort.Float64s(dists)
+	cutoff := 0.98 * dists[len(dists)/2]
+	if cutoff < 0.60 {
+		cutoff = 0.60
+	}
+	if cutoff > DefaultMaxVecDist {
+		cutoff = DefaultMaxVecDist
+	}
+	_ = s.SetMeta("vec_dist_cutoff", fmt.Sprintf("%.4f", cutoff))
+	_ = s.SetMeta("vec_dist_cutoff_model", modelID)
+	return cutoff, nil
+}
+
+// VecDistCutoff returns the calibrated L2 distance cutoff for the active turns_vec model, computing and caching
+// it once if absent.
+func (s *Store) VecDistCutoff() float64 {
+	model, _, err := s.GetMeta("vec_model")
+	if err != nil || model == "" {
+		return DefaultMaxVecDist
+	}
+	calModel, _, _ := s.GetMeta("vec_dist_cutoff_model")
+	if calModel == model {
+		if raw, ok, _ := s.GetMeta("vec_dist_cutoff"); ok {
+			if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	cutoff, err := s.CalibrateVecDistCutoff(model)
+	if err != nil || cutoff <= 0 {
+		return DefaultMaxVecDist
+	}
+	return cutoff
+}
+
+// PruneVecCache deletes vec_cache entries for models other than keepModel and reclaims space with VACUUM.
+func (s *Store) PruneVecCache(keepModel string) (int64, error) {
+	if keepModel == "" {
+		return 0, fmt.Errorf("keepModel is required")
+	}
+	res, err := s.DB.Exec(`DELETE FROM vec_cache WHERE model_id != ?`, keepModel)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := s.DB.Exec(`VACUUM`); err != nil {
+		return n, fmt.Errorf("vacuum: %w", err)
 	}
 	return n, nil
 }

@@ -71,7 +71,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if !strings.Contains(eOut, `"indexed": 3`) {
 		t.Fatalf("unexpected embed output: %s", eOut)
 	}
-	sOut := runCmd("search", "--json", "SQLite WAL files")
+	sOut := runCmd("search", "--json", "--session", "sess-e2e", "SQLite WAL files")
 	var hits []map[string]any
 	if err := json.Unmarshal([]byte(sOut), &hits); err != nil || len(hits) == 0 {
 		t.Fatalf("search json failed: %v out=%s", err, sOut)
@@ -94,7 +94,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected MEM_RADAR=0 to silence radar, got %q", radarOff)
 	}
 
-	// Verify local telemetry was logged for report, brief, show, search, and radar_abstain.
+	// Verify local telemetry was logged for report, brief, show, search, and radar_abstain, including session_id.
 	st, err := store.Open(memHome)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +104,12 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		var count int
 		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM telemetry WHERE event_type = ?`, ev).Scan(&count); err != nil || count < 1 {
 			t.Fatalf("expected telemetry event %q >= 1, got count=%d err=%v", ev, count, err)
+		}
+	}
+	for _, ev := range []string{"mem_search", "radar_abstain"} {
+		var count int
+		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM telemetry WHERE event_type = ? AND session_id = 'sess-e2e'`, ev).Scan(&count); err != nil || count < 1 {
+			t.Fatalf("expected telemetry event %q with session_id=sess-e2e, got count=%d err=%v", ev, count, err)
 		}
 	}
 }
