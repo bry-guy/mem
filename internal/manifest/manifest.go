@@ -157,6 +157,7 @@ func BuildBrief(st *store.Store, sessionID, repo string, limit int) (*Brief, err
 type BriefOptions struct {
 	SessionID       string
 	Repo            string
+	HiddenRepos     []string // left out of the session list
 	Limit           int
 	Schema          string // optional judgment schema pin (e.g. "2.0.0", "1.0.0", or exact schema_hash)
 	PreferredSchema string // optional active schema_hash preferred in auto mode
@@ -184,7 +185,7 @@ func BuildBriefWithOptions(st *store.Store, opts BriefOptions) (*Brief, error) {
 		limit = 10
 	}
 	if sessionID == "" {
-		sessions, err := st.ListSessions(repo, limit)
+		sessions, err := st.ListSessions(repo, limit, opts.HiddenRepos...)
 		if err != nil {
 			return nil, err
 		}

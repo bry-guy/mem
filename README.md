@@ -185,6 +185,7 @@ Every machine keeps its own `mem.db`. `mem sync` exchanges turns, scores, vector
 ```
 
 - **Buckets are the access boundary.** A session goes to its repo's bucket in `repos`, otherwise to `default_bucket`, and stays there until you `mem sync move` it. Without a `default_bucket`, unlisted repos are not uploaded. Give each machine a key for only the buckets it may read.
+- **Private repos:** list a repo in the top-level `private_repos` and `mem search`, `brief`, `show` and radar return its history only when run from inside that repo. It also never reaches `default_bucket`; give it its own bucket in `repos` to back it up. This keeps history from surfacing by accident. It is not a lock: any process running as you can still read `mem.db` and the transcripts, and `mem ui` shows everything.
 - `credentials_file` holds `{"access_key_id": "...", "secret_access_key": "..."}`. `MEM_S3_ACCESS_KEY_ID` and `MEM_S3_SECRET_ACCESS_KEY` override it.
 - Every machine must use the same embedding model; vectors from another model are ignored.
 - Text shaped like a credential (private keys, provider tokens, `password=...`) is replaced with `[redacted]` before upload. This is a safety net, not a guarantee: anything typed into a session can reach every machine with that bucket's key.
