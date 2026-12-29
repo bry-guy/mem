@@ -194,6 +194,73 @@ func TestUnlistedRepoNeverReachesTheSharedBucket(t *testing.T) {
 	}
 }
 
+func TestMoveSharesOnlyTheChosenHistory(t *testing.T) {
+	s3 := &fakeS3{objects: map[string][]byte{}}
+	mac, tau := machine(t, s3, "mac"), machine(t, s3, "tau")
+	ingest(t, mac, "swarm-1", "swarm", turn("swarm-1", "a", "use one agent by default", 1), turn("swarm-1", "b", "token ghp_"+strings.Repeat("a", 36), 2))
+	ingest(t, mac, "home-1", "brain", turn("home-1", "a", "the swarm chat", 1))
+	ingest(t, mac, "home-2", "brain", turn("home-2", "a", "private", 1))
+	_, err := mac.St.SaveManifest(store.Manifest{SessionID: "swarm-1", Status: "DONE", Contract: store.ManifestContract{Goal: "bounds"}}, false)
+	check(t, err)
+	push(t, mac)
+	if n := pull(t, tau); n != 0 {
+		t.Fatalf("tau received %d private turns", n)
+	}
+
+	ids, plan, err := mac.PlanMove("mem-tau", []string{"swarm"}, []string{"home-1"})
+	check(t, err)
+	if !slices.Equal(ids, []string{"home-1", "swarm-1"}) || len(plan) != 2 ||
+		plan[1] != (MoveRow{From: "mem-personal", Repo: "swarm", Sessions: 1, Turns: 2, Redacted: 1}) {
+		t.Fatalf("ids %v, plan %+v", ids, plan)
+	}
+	if push(t, mac) != 0 {
+		t.Fatal("planning a move sent something")
+	}
+	check(t, mac.St.MoveSessions("mem-tau", ids))
+	push(t, mac)
+	if n := pull(t, tau); n != 3 {
+		t.Errorf("tau received %d turns, want 3", n)
+	}
+	if text(t, tau, "home-2:a") != "" {
+		t.Error("a session that wasn't chosen was shared")
+	}
+	if got := text(t, tau, "swarm-1:b"); got == "" || strings.Contains(got, "ghp_") {
+		t.Errorf("moved turn = %q, want it present and redacted", got)
+	}
+	if m, err := tau.St.LatestManifest("swarm-1"); err != nil || m == nil {
+		t.Errorf("manifest didn't move: %v, %v", m, err)
+	}
+
+	ingest(t, mac, "swarm-1", "swarm", turn("swarm-1", "a", "use one agent by default", 1), turn("swarm-1", "c", "later", 3))
+	push(t, mac)
+	if pull(t, tau); text(t, tau, "swarm-1:c") != "later" {
+		t.Error("later turns of a moved session didn't follow it")
+	}
+	if ids, _, err := mac.PlanMove("mem-tau", []string{"swarm"}, nil); err != nil || len(ids) != 0 {
+		t.Errorf("second move = %v, %v; want nothing left", ids, err)
+	}
+}
+
+func TestMoveRefusesAmbiguousOrUnknownTargets(t *testing.T) {
+	mac := machine(t, &fakeS3{objects: map[string][]byte{}}, "mac")
+	ingest(t, mac, "home-1", "brain", turn("home-1", "a", "x", 1))
+	ingest(t, mac, "home-2", "brain", turn("home-2", "a", "y", 1))
+	for name, try := range map[string]struct {
+		to              string
+		repos, sessions []string
+	}{
+		"bucket not configured": {"mem-typo", []string{"brain"}, nil},
+		"nothing named":         {"mem-tau", nil, nil},
+		"unknown repo":          {"mem-tau", []string{"switchboard"}, nil},
+		"ambiguous session":     {"mem-tau", nil, []string{"home-"}},
+		"empty session":         {"mem-tau", nil, []string{""}},
+	} {
+		if ids, _, err := mac.PlanMove(try.to, try.repos, try.sessions); err == nil {
+			t.Errorf("%s: selected %v, want an error", name, ids)
+		}
+	}
+}
+
 func TestUnlistedRepoStaysLocalWithoutADefaultBucket(t *testing.T) {
 	s3 := &fakeS3{objects: map[string][]byte{}}
 	mac, tau := machine(t, s3, "mac"), machine(t, s3, "tau")

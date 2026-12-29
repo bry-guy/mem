@@ -176,6 +176,47 @@ func (s *Store) MarkPushed(bucket string, items []SyncState) error {
 	return tx.Commit()
 }
 
+// LocalSessionRepos returns the repo of every session that belongs to this machine.
+func (s *Store) LocalSessionRepos() (map[string]string, error) {
+	rows, err := s.DB.Query(`SELECT session_id, repo FROM sessions WHERE origin = ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, repo string
+		if err := rows.Scan(&id, &repo); err != nil {
+			return nil, err
+		}
+		out[id] = repo
+	}
+	return out, rows.Err()
+}
+
+// MoveSessions fixes sessions to bucket and forgets that their items were pushed, so the next push sends all of them.
+func (s *Store) MoveSessions(bucket string, sessionIDs []string) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, id := range sessionIDs {
+		for _, stmt := range []string{
+			`DELETE FROM sync_pushed WHERE id IN (SELECT turn_id FROM turns WHERE session_id = ?)`,
+			`DELETE FROM sync_pushed WHERE id IN (SELECT 'manifest:' || manifest_id FROM manifests WHERE session_id = ?)`,
+		} {
+			if _, err := tx.Exec(stmt, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_route(session_id, bucket) VALUES(?, ?)`, id, bucket); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // LoadSyncedTurn returns a turn with its judgments and, when every chunk is cached, its vectors.
 func (s *Store) LoadSyncedTurn(turnID, vecModel string) (*SyncedTurn, error) {
 	t, err := s.GetTurn(turnID)
