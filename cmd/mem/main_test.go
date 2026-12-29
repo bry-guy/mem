@@ -159,7 +159,8 @@ func TestPrivateRepoIsReadableOnlyFromInside(t *testing.T) {
 			t.Errorf("from app, mem %v = %q, %v; want only app", args, out, err)
 		}
 	}
-	for _, args := range [][]string{{"show", "finances-s:1"}, {"brief", "finances-s"}, {"search", "--repo", "finances", "estimate"}, {"brief", "--active", "--repo", "finances"}} {
+	for _, args := range [][]string{{"show", "finances-s:1"}, {"brief", "finances-s"}, {"search", "--repo", "finances", "estimate"}, {"brief", "--active", "--repo", "finances"},
+		{"replay", "triage", "--dry-run", "--repo", "finances"}, {"replay", "list", "--repo-dir", filepath.Join(root, "finances")}} {
 		if out, err := mem(args...); err == nil || out != "" {
 			t.Errorf("from app, mem %v = %q, want a refusal", args, out)
 		}
